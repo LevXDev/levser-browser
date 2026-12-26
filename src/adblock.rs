@@ -236,7 +236,7 @@ mod tests {
             "other"
         ));
         assert!(!should_block(
-            "https://github.com/thelevi34/codex-auto-handover",
+            "https://github.com/LevXDev/codex-auto-handover",
             "https://github.com/",
             "document"
         ));

@@ -3,7 +3,7 @@ name = "levser"
 version = "1.0.0"
 edition = "2021"
 description = "Levser Browser — ultra-fast, low-RAM Windows browser written in Rust with Brave adblock-rust and Chrome extension support"
-repository = "https://github.com/thelevi34/levser-browser"
+repository = "https://github.com/LevXDev/levser-browser"
 
 [workspace]
 members = ["setup"]

@@ -10,8 +10,8 @@ fn banding_versi() {
 #[test]
 fn sumber_rilis() {
     let (api, trusted) = source().unwrap();
-    assert_eq!(api, "https://api.github.com/repos/thelevi34/levser-browser/releases/latest");
-    assert_eq!(trusted, "https://github.com/thelevi34/levser-browser/releases/download/");
+    assert_eq!(api, "https://api.github.com/repos/LevXDev/levser-browser/releases/latest");
+    assert_eq!(trusted, "https://github.com/LevXDev/levser-browser/releases/download/");
 }
 
 /// A fake server replaces GitHub: a matching digest is accepted, a wrong digest or foreign address is rejected.
