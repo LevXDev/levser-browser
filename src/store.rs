@@ -72,6 +72,10 @@ pub struct Settings {
     pub no_autoplay: bool,
     /// Destination folder for downloads; empty = the Windows Downloads folder.
     pub downloads: String,
+    /// Smart dark mode for bright websites (automatically skips sites that already have dark mode).
+    pub dark_web: bool,
+    /// Optional custom search engine URL template (e.g. `https://kagi.com/search?q=%s`).
+    pub custom_engine: String,
 }
 
 /// Buttons visible from the start: forward through extensions. History, Bookmarks, and Downloads follow when
@@ -115,6 +119,8 @@ impl Default for Settings {
             mark_icons: false,
             no_autoplay: false,
             downloads: String::new(),
+            dark_web: false,
+            custom_engine: String::new(),
         }
     }
 }
@@ -168,7 +174,7 @@ pub struct Session {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Place(pub i32, pub i32, pub i32, pub i32, pub bool);
 
-/// Package family name when Madify was installed from the Microsoft Store (MSIX), otherwise None.
+/// Package family name when Levser was installed from the Microsoft Store (MSIX), otherwise None.
 pub fn package() -> Option<String> {
     let (mut b, mut n) = ([0u16; 128], 128u32);
     let r = unsafe {
@@ -312,8 +318,34 @@ pub fn one_line(t: &str) -> String {
     t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(glue)
 }
 
-pub fn resolve(input: &str, engine: usize) -> String {
+/// Quick search bangs for keyboard-first navigation (`!g`, `!gh`, `!yt`, `!ddg`, `!b`, `!w`, `!r`, `!d`).
+pub const BANGS: [(&str, &str); 8] = [
+    ("!g", "https://www.google.com/search?q="),
+    ("!ddg", "https://duckduckgo.com/?q="),
+    ("!b", "https://search.brave.com/search?q="),
+    ("!gh", "https://github.com/search?q="),
+    ("!yt", "https://www.youtube.com/results?search_query="),
+    ("!w", "https://en.wikipedia.org/w/index.php?search="),
+    ("!r", "https://crates.io/search?q="),
+    ("!d", "https://docs.rs/releases/search?query="),
+];
+
+/// Resolve a quick bang prefix like `!gh rust` into its target search URL.
+pub fn resolve_bang(text: &str) -> Option<String> {
+    let (prefix, rest) = text.trim().split_once(char::is_whitespace)?;
+    let q = rest.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let (_, base) = BANGS.iter().find(|(b, _)| b.eq_ignore_ascii_case(prefix))?;
+    Some(format!("{base}{}", encode_query(q)))
+}
+
+pub fn resolve_with_custom(input: &str, engine: usize, custom_engine: &str) -> String {
     let text = input.trim();
+    if let Some(bang_url) = resolve_bang(text) {
+        return bang_url;
+    }
     let lower = text.to_ascii_lowercase();
     if ["http://", "https://", "file:///", "levser://", "madify://", "view-source:", "chrome-extension://"].iter().any(|p| lower.starts_with(p))
         || lower == "about:blank"
@@ -348,13 +380,30 @@ pub fn resolve(input: &str, engine: usize) -> String {
             return format!("https://{text}");
         }
     }
-    search(text, engine)
+    search_with_custom(text, engine, custom_engine)
+}
+
+pub fn resolve(input: &str, engine: usize) -> String {
+    resolve_with_custom(input, engine, "")
+}
+
+/// Search address for `text`, using `custom_engine` when valid (supports `%s` placeholder or query prefix).
+pub fn search_with_custom(text: &str, engine: usize, custom_engine: &str) -> String {
+    let enc = encode_query(text.trim());
+    let custom = custom_engine.trim();
+    if custom.starts_with("https://") || custom.starts_with("http://") {
+        if custom.contains("%s") {
+            return custom.replace("%s", &enc);
+        }
+        return format!("{custom}{enc}");
+    }
+    let base = ENGINES.get(engine).unwrap_or(&ENGINES[0]).1;
+    format!("{base}{enc}")
 }
 
 /// Search address for `text`, even when it looks like a site address.
 pub fn search(text: &str, engine: usize) -> String {
-    let base = ENGINES.get(engine).unwrap_or(&ENGINES[0]).1;
-    format!("{base}{}", encode_query(text.trim()))
+    search_with_custom(text, engine, "")
 }
 
 /// Ctrl+Enter in the address box: "site" becomes https://www.site.com. None when it is not one plain word.
@@ -640,10 +689,17 @@ mod tests {
         assert_eq!(resolve("192.168.1.1", 0), "http://192.168.1.1");
         assert_eq!(resolve("tokopedia.com/cari?q=a", 0), "https://tokopedia.com/cari?q=a");
         assert_eq!(resolve("C:\\a b\\x.html", 0), "file:///C:/a%20b/x.html");
-        assert_eq!(dotcom(" Madify ").as_deref(), Some("https://www.madify.com"));
+        assert_eq!(dotcom(" Levser ").as_deref(), Some("https://www.levser.com"));
         assert!(dotcom("dua kata").is_none() && dotcom("situs.id").is_none() && dotcom("").is_none());
         assert_eq!(search("situs.com & b", 0), "https://www.google.com/search?q=situs.com+%26+b");
         assert_eq!(resolve("harga beras", 0), "https://www.google.com/search?q=harga+beras");
+        assert_eq!(resolve("!gh levser browser", 0), "https://github.com/search?q=levser+browser");
+        assert_eq!(resolve("!yt rust tutorial", 0), "https://www.youtube.com/results?search_query=rust+tutorial");
+        assert_eq!(resolve("!r adblock", 0), "https://crates.io/search?q=adblock");
+        assert_eq!(
+            resolve_with_custom("rust lang", 0, "https://kagi.com/search?q=%s"),
+            "https://kagi.com/search?q=rust+lang"
+        );
         assert_eq!(resolve("1+1=2 & é", 1), "https://duckduckgo.com/?q=1%2B1%3D2+%26+%C3%A9");
         assert!(resolve("javascript:alert(1)", 0).starts_with("https://www.google.com/search"));
         assert!(resolve("3.14", 0).starts_with("https://www.google.com/search"));

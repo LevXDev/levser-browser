@@ -543,3 +543,17 @@ Rust asli  ·  {} MB RAM  ·  Ringan & cepat|Native Rust  ·  {} MB RAM  ·  Lig
 Tidur tab otomatis: 20 dtk  ·  Batas RAM: 500 MB  ·  Saran pencarian langsung|Auto tab sleep: 20s  ·  RAM limit: 500 MB  ·  Live search suggestions|Suspensión automática: 20 s  ·  Límite RAM: 500 MB  ·  Sugerencias en vivo|自动休眠标签：20 秒  ·  内存上限：500 MB  ·  实时搜索建议|تنويم تلقائي: 20 ث  ·  حد الذاكرة: 500 MB  ·  اقتراحات بحث مباشرة|Tự ngủ tab: 20 giây  ·  Giới hạn RAM: 500 MB  ·  Gợi ý tìm kiếm trực tiếp
 Siap menjelajah dengan Levser|Ready to browse with Levser|Listo para navegar con Levser|准备好使用 Levser 浏览|جاهز للتصفح مع Levser|Sẵn sàng duyệt web với Levser
 Ringkasan performa dan perlindungan saat ini|Live performance and privacy summary|Resumen en vivo de rendimiento y privacidad|实时性能与隐私概览|ملخص مباشر للأداء والخصوصية|Tóm tắt hiệu năng và bảo mật trực tiếp
+Terjemahkan “{}”|Translate “{}”|Traducir “{}”|翻译“{}”|ترجمة “{}”|Dịch “{}”
+Palet Perintah|Command Palette|Paleta de comandos|命令面板|لوحة الأوامر|Bảng lệnh
+Simpan halaman|Save page|Guardar página|保存网页|حفظ الصفحة|Lưu trang
+Mode gelap pintar situs|Smart dark websites|Modo oscuro inteligente|智能网页深色模式|الوضع الداكن الذكي للمواقع|Chế độ tối thông minh cho web
+Gelapkan situs terang otomatis, tanpa mengganggu situs yang sudah gelap|Darken bright websites automatically while leaving dark sites untouched|Oscurece sitios claros automáticamente sin alterar los que ya son oscuros|自动变暗浅色网站，保持已有深色主题的网站不变|تعتيم المواقع الساطعة تلقائيًا مع ترك المواقع الداكنة كما هي|Tự làm tối trang web sáng mà không ảnh hưởng trang đã có giao diện tối
+Mesin pencari kustom|Custom search engine|Motor de búsqueda personalizado|自定义搜索引擎|محرك بحث مخصص|Công cụ tìm kiếm tùy chỉnh
+Gunakan {q} atau %s di URL. Kosongkan untuk memakai mesin bawaan|Use {q} or %s in URL. Leave empty to use the built-in engine|Usa {q} o %s en la URL. Déjalo vacío para usar el motor integrado|在网址中使用 {q} 或 %s。留空则使用内置引擎|استخدم {q} أو %s في الرابط. اتركه فارغًا لاستخدام المحرك الافتراضي|Dùng {q} hoặc %s trong URL. Để trống để dùng công cụ mặc định
+URL pencarian (mis. https://kagi.com/search?q={q})|Search URL (e.g. https://kagi.com/search?q={q})|URL de búsqueda (ej. https://kagi.com/search?q={q})|搜索网址（如 https://kagi.com/search?q={q}）|رابط البحث (مثال: https://kagi.com/search?q={q})|URL tìm kiếm (vd: https://kagi.com/search?q={q})
+Tutup tab di sebelah kanan|Close tabs to the right|Cerrar pestañas a la derecha|关闭右侧标签页|إغلاق علامات التبويب على اليمين|Đóng các tab bên phải
+Tutup tab di sebelah kiri|Close tabs to the left|Cerrar pestañas a la izquierda|关闭左侧标签页|إغلاق علامات التبويب على اليسار|Đóng các tab bên trái
+Halaman disimpan ke {}|Page saved to {}|Página guardada en {}|网页已保存至 {}|تم حفظ الصفحة في {}|Đã lưu trang vào {}
+Halaman gagal disimpan.|Could not save the page.|No se pudo guardar la página.|无法保存网页。|تعذّر حفظ الصفحة.|Không thể lưu trang.
+Terjemahan gagal.|Translation failed.|Error al traducir.|翻译失败。|فشلت الترجمة.|Dịch thất bại.
+Cari di web|Search web|Buscar en la web|网页搜索|البحث في الويب|Tìm trên web

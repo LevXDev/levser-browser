@@ -19,6 +19,8 @@ thread_local! {
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
     /// Media waits for the user to touch the page (see `STILL_JS`).
     pub static STILL: Cell<bool> = const { Cell::new(false) };
+    /// Smart dark mode for bright websites (auto-skips websites that already have dark mode).
+    pub static DARK_WEB: Cell<bool> = const { Cell::new(false) };
     /// Target language for translation, and whether quick translation of selected text is on.
     static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), false)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -390,7 +392,9 @@ impl View {
                             if text.chars().count() > 30 {
                                 short.push('…');
                             }
-                            add(0, crate::lang::trf("Cari “{}” di web", &[&short]), Ev::Search, text.chars().take(500).collect())?;
+                            let snippet: String = text.chars().take(500).collect();
+                            add(0, crate::lang::trf("Cari “{}” di web", &[&short]), Ev::Search, snippet.clone())?;
+                            add(1, crate::lang::trf("Terjemahkan “{}”", &[&short]), Ev::TrSelection, snippet)?;
                         }
                         if flag(|p| on.HasLinkUri(p)) {
                             let url: String = read(|p| on.LinkUri(p)).into();
@@ -425,7 +429,7 @@ impl View {
                         }
                         // Apply Brave adblock-rust site-specific cosmetic hiding rules cleanly on load.
                         if id != POP_ID && ADBLOCK.get() {
-                            if let Some(w) = w {
+                            if let Some(w) = w.as_ref() {
                                 let page_url = read(|p| w.Source(p));
                                 if let Some(css) = crate::adblock::cosmetic_css(&page_url) {
                                     let js = format!(
@@ -435,6 +439,13 @@ impl View {
                                     let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                                     let _ = w.ExecuteScript(&HSTRING::from(js), &done);
                                 }
+                            }
+                        }
+                        // Smart Website Dark Mode: darken bright pages while skipping sites that already have dark mode.
+                        if id != POP_ID && DARK_WEB.get() {
+                            if let Some(w) = w.as_ref() {
+                                let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                                let _ = w.ExecuteScript(&HSTRING::from(DARK_WEB_ON_JS), &done);
                             }
                         }
                         Ok(())
@@ -1033,6 +1044,21 @@ impl View {
             post(Ev::MediaPage(id, r.map(|mut r| r["result"]["value"].take()).unwrap_or_default()));
         });
     }
+    /// Smart Website Dark Mode: darken bright pages while automatically preserving sites that already have dark mode.
+    pub fn apply_dark_web(&self, on: bool) {
+        let js = if on { DARK_WEB_ON_JS } else { DARK_WEB_OFF_JS };
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(js), &done) };
+    }
+    /// Capture current page HTML for `Ctrl+S` Save Web Page.
+    pub fn dump_html(&self, title: String) {
+        let ask = serde_json::json!({ "expression": "'<!DOCTYPE html>\\n' + document.documentElement.outerHTML", "returnByValue": true });
+        devtools(&self.web, "", "Runtime.evaluate", ask, move |r| {
+            if let Some(html) = r.and_then(|v| v["result"]["value"].as_str().map(str::to_string)) {
+                post(Ev::PageHtml(title, html));
+            }
+        });
+    }
     /// Cookies this tab would send to `url`, as a `Cookie` header.
     pub fn cookies_for(&self, url: &str, done: impl FnOnce(String) + 'static) {
         let done = std::rc::Rc::new(Cell::new(Some(done)));
@@ -1345,6 +1371,30 @@ pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
     out[1..].sort_by_key(|x| std::cmp::Reverse(x.1));
     out
 }
+
+/// Smart Website Dark Mode: detects already-dark pages (luminance, color-scheme, dark classes) and leaves them alone.
+const DARK_WEB_ON_JS: &str = r#"(()=>{try{
+if(document.getElementById('levser-smart-dark'))return;
+const html=document.documentElement,body=document.body;
+const cs=(el)=>{try{return getComputedStyle(el);}catch(e){return null;}};
+const parseRgb=(s)=>{const m=s&&s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);if(!m)return null;const a=m[4]===undefined?1:parseFloat(m[4]);return a<0.15?null:[+m[1],+m[2],+m[3]];};
+const isDarkBg=(el)=>{const st=cs(el);const rgb=parseRgb(st&&st.backgroundColor);if(!rgb)return false;const lum=(0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2])/255;return lum<0.36;};
+const hasDarkHint=()=>{
+  const m=document.querySelector('meta[name="color-scheme"]');
+  if(m&&/^\s*dark\b/i.test(m.content||''))return true;
+  const dt=(html.getAttribute('data-theme')||html.getAttribute('data-color-mode')||(body&&body.getAttribute('data-theme'))||'').toLowerCase();
+  if(dt.includes('dark')||dt.includes('night')||dt.includes('dim'))return true;
+  if(html.classList.contains('dark')||(body&&body.classList.contains('dark')))return true;
+  const hcs=cs(html);if(hcs&&hcs.colorScheme&&hcs.colorScheme.trim()==='dark')return true;
+  return isDarkBg(body)||isDarkBg(html);
+};
+if(hasDarkHint())return;
+const s=document.createElement('style');s.id='levser-smart-dark';
+s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#121316!important}img,video,picture,canvas,iframe,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg)!important}';
+(document.head||html).appendChild(s);
+}catch(e){}})()"#;
+
+const DARK_WEB_OFF_JS: &str = r#"(()=>{try{const s=document.getElementById('levser-smart-dark');if(s)s.remove();}catch(e){}})()"#;
 
 /// Map WebView2 resource context to Brave `adblock-rust` request resource type.
 fn adblock_resource_type(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {

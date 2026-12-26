@@ -72,12 +72,13 @@ pub const WM_SUGGEST: u32 = WM_APP + 9;
 type MediaReply = (u64, String, Vec<crate::media::MediaItem>);
 type Painted = (String, i32, i32, Vec<u32>);
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader, Translate, Media,
+    Palette, SavePage, DarkWeb, Douse,
 }
 
 pub enum ExtEv {
@@ -122,6 +123,14 @@ pub enum Ev {
     OpenBack(u64, String),
     /// Search for the text selected on the page.
     Search(u64, String),
+    /// Translate the text selected on the page from the context menu.
+    TrSelection(u64, String),
+    /// Page HTML captured for Save Page (`Ctrl+S`).
+    PageHtml(String, String),
+    /// Result of writing a saved page to disk.
+    PageSaved(Result<PathBuf, String>),
+    /// Toggle smart website dark mode (`Ctrl+Shift+M`).
+    ToggleDarkWeb,
     Readable(u64, bool),
     /// This tab's startup scripts are registered, so its first page may open.
     First(u64),
@@ -131,6 +140,8 @@ pub enum Ev {
     CloseTab(u64),
     ForceClose(u64),
     CloseOthers(u64),
+    CloseRight(u64),
+    CloseLeft(u64),
     Duplicate(u64),
     Mute(u64),
     Pin(u64),
@@ -200,6 +211,7 @@ pub enum Ev {
     PopMove(i32, i32),
     PopClick(i32, i32),
     PopKey(u16),
+    PopTyped,
     PopBlur,
     DlNew(u64, ICoreWebView2DownloadOperation),
     DlTick,
@@ -265,6 +277,8 @@ pub enum Ev {
 
 pub enum Modal {
     MainMenu,
+    Palette,
+    SavePage(String, String),
     TabMenu(u64, bool),
     GroupMenu(u64),
     ProfileMenu,
@@ -524,8 +538,8 @@ pub struct App {
     pop: Option<ui::Pop>,
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
-    /// Switch positions 0..1: ad blocking, bookmarks bar, tab restore, Living Crater.
-    tog: [f32; 13],
+    /// Switch positions 0..1: ad blocking, bookmarks bar, tab restore, Living Crater, ... + smart dark web.
+    tog: [f32; 14],
     /// The cursor is over the compact side tabs, and whether that bar is currently widened.
     side_hot: bool,
     side_open: bool,
@@ -637,7 +651,9 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
         (true, false, false) => match v {
             VK_T | VK_N => NewTab,
             VK_W | VK_F4 => CloseTab,
-            VK_L | VK_K => FocusUrl,
+            VK_L => FocusUrl,
+            VK_K => Palette,
+            VK_S => SavePage,
             VK_R => Reload,
             VK_D => Star,
             VK_H => History,
@@ -653,6 +669,8 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_B => ToggleBar,
             VK_O => Bookmarks,
             VK_E => Burn,
+            VK_M => DarkWeb,
+            VK_D => Douse,
             VK_OEM_COMMA => SideTabs,
             VK_TAB => PrevTab,
             _ => return None,
@@ -684,12 +702,13 @@ impl App {
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         engine::STILL.set(set.no_autoplay);
+        engine::DARK_WEB.set(set.dark_web);
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into(), ..Default::default() })
                 .to_vec()
         });
-        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay].map(|b| b as u8 as f32);
+        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (tr_tx, tr_rx) = std::sync::mpsc::channel();
         let (media_tx, media_rx) = std::sync::mpsc::channel();
@@ -819,7 +838,7 @@ impl App {
             self.active = s.active.min(self.tabs.len().saturating_sub(1));
         }
         if let Some(u) = url {
-            self.add_tab(&store::resolve(&u, self.set.engine), "");
+            self.add_tab(&store::resolve_with_custom(&u, self.set.engine, &self.set.custom_engine), "");
             self.active = self.tabs.len() - 1;
         }
         if self.tabs.is_empty() {
@@ -1660,8 +1679,49 @@ impl App {
             }
             Ev::OpenBack(id, u) => self.open_back(id, &u),
             Ev::Search(id, t) => {
-                let u = store::search(&t, self.set.engine);
+                let u = store::search_with_custom(&t, self.set.engine, &self.set.custom_engine);
                 self.handle(Ev::OpenTab(id, u));
+            }
+            Ev::TrSelection(_id, text) => {
+                let target = self.set.tr_lang.clone();
+                let (tx, hwnd) = (self.tr_tx.clone(), self.hwnd.0 as isize);
+                std::thread::spawn(move || {
+                    let msg = match crate::translate::translate_quick(&text, &target, true) {
+                        Ok(res) => {
+                            let mut out = format!("{} → {}\n\n{}", res.src.to_uppercase(), res.tl.to_uppercase(), res.text);
+                            if !res.phonetic.is_empty() {
+                                out.push_str(&format!("\n/{}/", res.phonetic));
+                            }
+                            for d in res.dict.iter().take(2) {
+                                out.push_str(&format!("\n\n[{}] {}", d.pos, d.terms.join(", ")));
+                            }
+                            out
+                        }
+                        Err(_) => tr("Terjemahan gagal.").to_string(),
+                    };
+                    let _ = tx.send((u64::MAX, msg));
+                    let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_TRANSLATE, WPARAM(0), LPARAM(0)) };
+                });
+                paint = false;
+            }
+            Ev::PageHtml(title, html) => {
+                self.modals.push(Modal::SavePage(title, html));
+                paint = false;
+            }
+            Ev::PageSaved(res) => {
+                let m = match res {
+                    Ok(p) => trf("Halaman disimpan ke {}", &[&p.display()]),
+                    Err(e) => format!("{}\n\n{e}", tr("Halaman gagal disimpan.")),
+                };
+                self.modals.push(Modal::Msg(m));
+            }
+            Ev::ToggleDarkWeb => {
+                self.set.dark_web = !self.set.dark_web;
+                engine::DARK_WEB.set(self.set.dark_web);
+                for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                    v.apply_dark_web(self.set.dark_web);
+                }
+                self.save_settings();
             }
             Ev::Readable(id, yes) => {
                 if let Some(i) = self.index(id) {
@@ -1695,6 +1755,44 @@ impl App {
                     // Tabs that are downloading are not closed along with the others.
                     self.tabs.retain(|t| t.id == id || t.downloads > 0);
                     self.active = self.index(id).unwrap_or(0);
+                }
+            }
+            Ev::CloseRight(id) => {
+                if let Some(pos) = self.index(id) {
+                    let active_id = self.tabs[self.active].id;
+                    let mut keep = Vec::with_capacity(self.tabs.len());
+                    for (idx, t) in self.tabs.drain(..).enumerate() {
+                        if idx <= pos || t.pinned || t.downloads > 0 {
+                            keep.push(t);
+                        } else if t.page == Page::Web && t.burn.is_none() {
+                            self.closed.push((t.url.clone(), t.title.clone()));
+                            if self.closed.len() > 25 {
+                                self.closed.remove(0);
+                            }
+                        }
+                    }
+                    self.tabs = keep;
+                    let next = self.index(active_id).or_else(|| self.index(id)).unwrap_or(0);
+                    self.activate(next);
+                }
+            }
+            Ev::CloseLeft(id) => {
+                if let Some(pos) = self.index(id) {
+                    let active_id = self.tabs[self.active].id;
+                    let mut keep = Vec::with_capacity(self.tabs.len());
+                    for (idx, t) in self.tabs.drain(..).enumerate() {
+                        if idx >= pos || t.pinned || t.downloads > 0 {
+                            keep.push(t);
+                        } else if t.page == Page::Web && t.burn.is_none() {
+                            self.closed.push((t.url.clone(), t.title.clone()));
+                            if self.closed.len() > 25 {
+                                self.closed.remove(0);
+                            }
+                        }
+                    }
+                    self.tabs = keep;
+                    let next = self.index(active_id).or_else(|| self.index(id)).unwrap_or(0);
+                    self.activate(next);
                 }
             }
             Ev::Duplicate(id) => {
@@ -1846,7 +1944,7 @@ impl App {
             },
             Ev::Cmd(c) => self.command(c),
             Ev::Go(t) => {
-                let u = store::resolve(&t, self.set.engine);
+                let u = store::resolve_with_custom(&t, self.set.engine, &self.set.custom_engine);
                 self.open_new(&u);
             }
             Ev::Size(min) => {
@@ -1947,7 +2045,9 @@ impl App {
             }
             Ev::TrMsg => {
                 while let Ok((id, reply)) = self.tr_rx.try_recv() {
-                    if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
+                    if id == u64::MAX {
+                        self.modals.push(Modal::Msg(reply));
+                    } else if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
                         v.post_msg(&reply);
                     }
                 }
@@ -2055,7 +2155,7 @@ impl App {
                 let t = self.edit_text();
                 if !t.trim().is_empty() {
                     if !self.typed_dns(&t) {
-                        let u = store::resolve(&t, self.set.engine);
+                        let u = store::resolve_with_custom(&t, self.set.engine, &self.set.custom_engine);
                         self.navigate(&u);
                     }
                 }
@@ -2297,6 +2397,10 @@ impl App {
             Ev::PopClick(x, y) => self.pop_click(x, y),
             Ev::PopKey(k) => {
                 self.pop_key(k);
+                paint = false;
+            }
+            Ev::PopTyped => {
+                self.pop_typed();
                 paint = false;
             }
             Ev::PopBlur => {
@@ -2565,6 +2669,16 @@ impl App {
             }
             Cmd::Unfull => self.set_full(false),
             Cmd::Quit => self.quit(),
+            Cmd::Palette => self.modals.push(Modal::Palette),
+            Cmd::SavePage => {
+                let t = &self.tabs[self.active];
+                match (t.page, &t.view) {
+                    (Page::Web, Some(v)) => v.dump_html(t.label().to_string()),
+                    _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                }
+            }
+            Cmd::DarkWeb => self.handle(Ev::ToggleDarkWeb),
+            Cmd::Douse => self.handle(Ev::Douse),
         }
     }
 
@@ -3278,6 +3392,12 @@ fn run_modal(m: Modal) {
                 dispatch(Ev::ExportMarks(p));
             }
         }
+        Modal::SavePage(title, html) => {
+            if let Some(p) = crate::save_page_as(MAIN.get(), &title) {
+                let res = std::fs::write(&p, html.as_bytes()).map(|_| p).map_err(|e| e.to_string());
+                dispatch(Ev::PageSaved(res));
+            }
+        }
         Modal::LoadCrx => {
             if let Some(p) = crate::pick_crx(MAIN.get()) {
                 dispatch(Ev::CrxPicked(p));
@@ -3330,6 +3450,11 @@ mod tests {
         assert_eq!(map_key(VK_T.0, true, false, false), Some(Cmd::NewTab));
         assert_eq!(map_key(VK_T.0, true, true, false), Some(Cmd::Reopen));
         assert_eq!(map_key(VK_E.0, true, true, false), Some(Cmd::Burn));
+        assert_eq!(map_key(VK_K.0, true, false, false), Some(Cmd::Palette));
+        assert_eq!(map_key(VK_L.0, true, false, false), Some(Cmd::FocusUrl));
+        assert_eq!(map_key(VK_S.0, true, false, false), Some(Cmd::SavePage));
+        assert_eq!(map_key(VK_M.0, true, true, false), Some(Cmd::DarkWeb));
+        assert_eq!(map_key(VK_D.0, true, true, false), Some(Cmd::Douse));
         assert_eq!(map_key(VK_P.0, false, false, true), Some(Cmd::Pip));
         assert_eq!(map_key(VK_T.0, false, false, true), Some(Cmd::Translate));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));

@@ -10,6 +10,8 @@ const AWAKE_NEW: u8 = 252;
 pub(super) const AWAKE_MAX: usize = 100;
 pub(super) const FOLDER_NAME: u8 = 253;
 pub(super) const MARK_NAME: u8 = 251;
+pub(super) const CUSTOM_ENGINE: u8 = 250;
+const PALETTE_MAX: usize = 8;
 /// This much of a folder shows in its menu; the rest is on the Bookmarks page.
 const FOLDER_SHOW: usize = 14;
 
@@ -131,6 +133,12 @@ enum Kind {
     AddMark { title: HWND, url: HWND },
     /// Dialog for renaming a tab group, with one input box.
     Rename { edit: HWND, group: u8 },
+    /// Keyboard-native TUI Command Palette (`Ctrl+K`) with live fuzzy filtering.
+    Palette {
+        edit: HWND,
+        all: Vec<crate::palette::PaletteEntry>,
+        shown: Vec<crate::palette::PaletteEntry>,
+    },
 }
 
 pub struct Pop {
@@ -177,8 +185,8 @@ impl App {
 
     // ---- animation ----
 
-    fn toggles(&self) -> [bool; 13] {
-        [self.set.adblock, self.set.bookmark_bar, self.set.restore, self.set.live_wall, self.set.updates, self.set.side_tabs, self.set.ram_cache, self.set.drive_sync, self.set.bar_home, self.set.side_slim, self.set.compact, self.set.mark_icons, self.set.no_autoplay]
+    fn toggles(&self) -> [bool; 14] {
+        [self.set.adblock, self.set.bookmark_bar, self.set.restore, self.set.live_wall, self.set.updates, self.set.side_tabs, self.set.ram_cache, self.set.drive_sync, self.set.bar_home, self.set.side_slim, self.set.compact, self.set.mark_icons, self.set.no_autoplay, self.set.dark_web]
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -1271,6 +1279,8 @@ impl App {
 
                 self.mode_row(&c, row(y));
                 y += rh;
+                self.toggle_row(&c, row(y), "Mode gelap pintar situs", "Gelapkan situs terang otomatis, tanpa mengganggu situs yang sudah gelap", 13);
+                y += rh;
                 self.toggle_row(&c, row(y), "Tampilan ringkas", "Bar tab dan toolbar lebih pendek, halaman lebih luas", 10);
                 y += rh;
                 self.button_row(&c, row(y), "Tombol toolbar", "Pilih tombol yang tampil, atau klik kanan di toolbar", "Atur", 11, false);
@@ -1369,6 +1379,13 @@ impl App {
                 y += rh;
                 self.pick_row(&c, row(y), "Mesin pencari", "Dipakai saat ketikan bukan alamat", &ENGINES.map(|e| e.0), self.set.engine, ENGINE);
                 y += rh;
+                let ce_sub = if self.set.custom_engine.is_empty() {
+                    tr("Gunakan {q} atau %s di URL. Kosongkan untuk memakai mesin bawaan").to_string()
+                } else {
+                    self.set.custom_engine.clone()
+                };
+                self.button_row(&c, row(y), "Mesin pencari kustom", &ce_sub, "Atur", 15, false);
+                y += rh;
                 self.toggle_row(&c, row(y), "Pulihkan tab saat Levser dibuka", "Halaman baru dimuat ketika tabnya diklik", 2);
                 y += rh;
                 if crate::store::package().is_none() {
@@ -1391,11 +1408,13 @@ impl App {
                 y += rh;
             }
             5 => {
-                const KEYS: [(&str, &str); 16] = [
-                    ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"), ("Tutup tab", "Ctrl+W"),
-                    ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"), ("Kotak alamat", "Ctrl+L"),
-                    ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"), ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"),
-                    ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Home page", "Alt+Home"),
+                const KEYS: [(&str, &str); 20] = [
+                    ("Palet Perintah", "Ctrl+K"), ("Simpan halaman", "Ctrl+S"), ("Mode gelap pintar situs", "Ctrl+Shift+M"),
+                    ("Padamkan tab lain", "Ctrl+Shift+D"), ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"),
+                    ("Tutup tab", "Ctrl+W"), ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"),
+                    ("Kotak alamat", "Ctrl+L"), ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"),
+                    ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"), ("Jendela privat", "Ctrl+Shift+N"),
+                    ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Home page", "Alt+Home"),
                     ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
                 ];
                 let cols = if w >= s(620) { 2 } else { 1 };
@@ -1818,6 +1837,7 @@ impl App {
                     self.set.no_autoplay = !self.set.no_autoplay;
                     self.sync_still();
                 }
+                13 => self.handle(Ev::ToggleDarkWeb),
                 7 => self.toggle_drive(),
                 6 => {
                     self.set.ram_cache = !self.set.ram_cache;
@@ -1847,6 +1867,7 @@ impl App {
                 12 => self.modals.push(Modal::HomeMenu),
                 13 => self.open_name(AWAKE_NEW, ""),
                 14 => self.modals.push(Modal::DownloadDir),
+                15 => self.open_name(CUSTOM_ENGINE, &self.set.custom_engine.clone()),
                 10 => self.modals.push(Modal::ExportMarks),
                 _ => self.handle(Ev::Douse),
             },
@@ -2009,6 +2030,7 @@ impl App {
             let cmd = |glyph, text: &str, key, c| Item { look: Look::Row, glyph, text: tr(text).into(), key, on: false, ev: Some(Ev::Cmd(c)) };
             let sep = || Item { look: Look::Row, glyph: "", text: String::new(), key: "", on: false, ev: None };
             match m {
+                Modal::Palette => self.open_palette(),
                 Modal::MainMenu => {
                     let asleep = self.tabs.iter().filter(|t| t.view.as_ref().is_some_and(|v| v.suspended)).count();
                     let info = trf("{} MB terpakai  ·  {} tab, {} tidur", &[&self.mem_total(), &self.tabs.len(), &asleep]);
@@ -2025,6 +2047,7 @@ impl App {
                         step("\u{E738}", "", Cmd::ZoomOut),
                         step("", &format!("{:.0}%", zoom.unwrap_or(1.0) * 100.0), Cmd::ZoomReset),
                         step("\u{E710}", "", Cmd::ZoomIn),
+                        cmd("\u{E756}", "Palet Perintah", "Ctrl+K", Cmd::Palette),
                         cmd("\u{E81C}", "Riwayat", "Ctrl+H", Cmd::History),
                         cmd("\u{E734}", "Bookmark", "Ctrl+Shift+O", Cmd::Bookmarks),
                         cmd("\u{E896}", "Unduhan", "Ctrl+J", Cmd::Downloads),
@@ -2034,15 +2057,17 @@ impl App {
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
                         cmd("\u{F2B7}", if t.translated { "Tampilkan halaman asli" } else { "Terjemahkan halaman" }, "Alt+T", Cmd::Translate),
                         cmd("\u{E714}", "Unduh media", "", Cmd::Media),
+                        cmd("\u{E74E}", "Simpan halaman", "Ctrl+S", Cmd::SavePage),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
                         sep(),
+                        Item { on: self.set.dark_web, ..cmd("\u{E708}", "Mode gelap pintar situs", "Ctrl+Shift+M", Cmd::DarkWeb) },
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
                         item("\u{E771}", "Tema", "", Some(Ev::Section(0))),
                         cmd("\u{E713}", "Pengaturan", "", Cmd::Settings),
                         item("\u{E77B}", "Profil", "", Some(Ev::ProfileMenu)),
                         cmd("\u{E7E8}", "Keluar", "", Cmd::Quit),
                     ];
-                    self.open_menu(v, 324, 1, Some(Hit::Menu));
+                    self.open_menu(v, 336, 1, Some(Hit::Menu));
                 }
                 Modal::ProfileMenu => {
                     let cur = self.current_profile();
@@ -2090,9 +2115,12 @@ impl App {
                     }
                     v.push(item("\u{E790}", "Grup warna", "", Some(Ev::GroupMenu(id))));
                     v.push(sep());
+                    v.push(cmd("\u{E7A7}", "Buka lagi tab tertutup", "Ctrl+Shift+T", Cmd::Reopen));
                     v.push(item("\u{E711}", "Tutup tab", "Ctrl+W", Some(Ev::CloseTab(id))));
                     v.push(item("\u{E8BB}", "Tutup tab lainnya", "", Some(Ev::CloseOthers(id))));
-                    self.open_menu(v, 260, 3, None);
+                    v.push(item("\u{E72A}", "Tutup tab di sebelah kanan", "", Some(Ev::CloseRight(id))));
+                    v.push(item("\u{E72B}", "Tutup tab di sebelah kiri", "", Some(Ev::CloseLeft(id))));
+                    self.open_menu(v, 286, 3, None);
                 }
                 Modal::GroupMenu(id) => {
                     let cur = self.index(id).map_or(0, |i| self.tabs[i].group);
@@ -2527,10 +2555,188 @@ impl App {
         self.show_pop(Pop { kind: Kind::Ask(text, ok, ev, cancel), sel, tag: 0, w, h }, p);
     }
 
+    fn build_palette_entries(&self) -> Vec<crate::palette::PaletteEntry> {
+        use crate::palette::{PaletteAction, PaletteEntry};
+        let mut out = Vec::with_capacity(32 + self.tabs.len() + self.marks.len());
+        let cmd_item = |title: &str, detail: &str, key: &'static str, active: bool, action: PaletteAction| PaletteEntry {
+            kind: "CMD",
+            title: title.to_string(),
+            detail: detail.to_string(),
+            key,
+            active,
+            action,
+        };
+        let dark_state = if self.set.dark_web { "ON" } else { "OFF" };
+        let ab_state = if self.set.adblock { "ON" } else { "OFF" };
+        let side_state = if self.set.side_tabs { "Vertical" } else { "Horizontal" };
+        out.push(cmd_item(
+            tr("Mode gelap pintar situs"),
+            &format!("{} · {}", dark_state, tr("Gelapkan situs terang otomatis, tanpa mengganggu situs yang sudah gelap")),
+            "Ctrl+Shift+M",
+            self.set.dark_web,
+            PaletteAction::ToggleDarkWeb,
+        ));
+        out.push(cmd_item(
+            tr("Simpan halaman"),
+            "Export current web page as standalone HTML",
+            "Ctrl+S",
+            false,
+            PaletteAction::SavePage,
+        ));
+        out.push(cmd_item(
+            tr("Padamkan tab lain"),
+            &format!("{} MB RAM · {} sleepable tabs", self.mem_total(), self.sleepable()),
+            "Ctrl+Shift+D",
+            false,
+            PaletteAction::Douse,
+        ));
+        out.push(cmd_item(
+            tr("Blokir iklan dan pelacak"),
+            &format!("{} · Brave adblock-rust ({} blocked)", ab_state, engine::BLOCK_COUNT.get()),
+            "",
+            self.set.adblock,
+            PaletteAction::ToggleAdblock,
+        ));
+        out.push(cmd_item(tr("Tab baru"), "Open a fresh start page tab", "Ctrl+T", false, PaletteAction::Cmd(Cmd::NewTab)));
+        out.push(cmd_item(tr("Tab Bara"), "Auto-closing ephemeral private tab", "Ctrl+Shift+E", false, PaletteAction::Cmd(Cmd::Burn)));
+        out.push(cmd_item(tr("Jendela privat"), "Launch clean incognito browser window", "Ctrl+Shift+N", false, PaletteAction::Cmd(Cmd::Private)));
+        out.push(cmd_item(tr("Tab vertikal"), &format!("Current layout: {side_state}"), "Ctrl+Shift+,", self.set.side_tabs, PaletteAction::Cmd(Cmd::SideTabs)));
+        out.push(cmd_item(tr("Tab vertikal ringkas"), "Hover-expand icon-only vertical tab rail", "", self.set.side_slim, PaletteAction::ToggleSideSlim));
+        out.push(cmd_item(tr("Terjemahkan halaman"), "Translate active page via Google Translate", "Alt+T", self.tabs[self.active].translated, PaletteAction::Cmd(Cmd::Translate)));
+        out.push(cmd_item(tr("Mode Baca"), "Clean distraction-free article reader", "", false, PaletteAction::Cmd(Cmd::Reader)));
+        out.push(cmd_item(tr("Video di jendela kecil"), "Float active video in Picture-in-Picture", "Alt+P", false, PaletteAction::Cmd(Cmd::Pip)));
+        out.push(cmd_item(tr("Pemakaian memori"), &format!("Inspect live process RAM ({} MB total)", self.mem_total()), "", false, PaletteAction::Cmd(Cmd::Memory)));
+        out.push(cmd_item(tr("Bookmark"), "Browse and manage saved bookmarks", "Ctrl+Shift+O", false, PaletteAction::Cmd(Cmd::Bookmarks)));
+        out.push(cmd_item(tr("Riwayat"), "Search visited pages", "Ctrl+H", false, PaletteAction::Cmd(Cmd::History)));
+        out.push(cmd_item(tr("Unduhan"), "View active and completed downloads", "Ctrl+J", false, PaletteAction::Cmd(Cmd::Downloads)));
+        out.push(cmd_item(tr("Ekstensi"), "Chrome Web Store & unpacked CRX extensions", "", false, PaletteAction::Cmd(Cmd::Extensions)));
+        out.push(cmd_item(tr("Pengaturan"), "Appearance, performance, privacy, DNS & search", "", false, PaletteAction::Cmd(Cmd::Settings)));
+        out.push(cmd_item(tr("Buka lagi tab tertutup"), "Restore the most recently closed tab", "Ctrl+Shift+T", false, PaletteAction::Cmd(Cmd::Reopen)));
+        out.push(cmd_item(tr("Layar penuh"), "Toggle borderless fullscreen mode", "F11", self.user_full, PaletteAction::Cmd(Cmd::Fullscreen)));
+
+        // Open tabs (instant fuzzy tab switcher)
+        for (idx, t) in self.tabs.iter().enumerate() {
+            let status = if idx == self.active {
+                "active"
+            } else if t.view.as_ref().is_some_and(|v| v.suspended) {
+                "asleep"
+            } else if t.pinned {
+                "pinned"
+            } else {
+                "open"
+            };
+            let detail = if t.url.is_empty() {
+                format!("tab #{} · {}", idx + 1, status)
+            } else {
+                format!("{} · {}", status, t.url)
+            };
+            out.push(PaletteEntry {
+                kind: "TAB",
+                title: t.label().to_string(),
+                detail,
+                key: if idx == self.active { "ACTIVE" } else { "" },
+                active: idx == self.active,
+                action: PaletteAction::SwitchTab(idx),
+            });
+        }
+
+        // Recently closed tabs
+        for (idx, (u, title)) in self.closed.iter().enumerate().rev().take(8) {
+            out.push(PaletteEntry {
+                kind: "REC",
+                title: if title.is_empty() { host_of(u).to_string() } else { title.clone() },
+                detail: u.clone(),
+                key: "REOPEN",
+                active: false,
+                action: PaletteAction::ReopenClosed(idx),
+            });
+        }
+
+        // Bookmarks
+        for m in self.marks.iter().take(60) {
+            out.push(PaletteEntry {
+                kind: "BM",
+                title: m.title.clone(),
+                detail: m.url.clone(),
+                key: "",
+                active: false,
+                action: PaletteAction::OpenUrl(m.url.clone()),
+            });
+        }
+        out
+    }
+
+    /// Open (or toggle closed) the keyboard-native TUI Command Palette (`Ctrl+K`).
+    pub(super) fn open_palette(&mut self) {
+        if matches!(self.pop, Some(Pop { kind: Kind::Palette { .. }, .. })) {
+            self.close_pop();
+            self.pop_closed = None;
+            return;
+        }
+        let all = self.build_palette_entries();
+        let shown = crate::palette::filter_entries(&all, "", PALETTE_MAX);
+        let (w, h) = (self.s(608), self.s(446));
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let mut p = POINT {
+            x: (r.left + r.right - w) / 2,
+            y: r.top + self.s(86),
+        };
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let m = mi.rcWork;
+            p.x = p.x.min(m.right - w).max(m.left);
+            p.y = p.y.min(m.bottom - h).max(m.top);
+        }
+        let inst = HINSTANCE(unsafe { GetWindowLongPtrW(self.menu, GWLP_HINSTANCE) } as *mut _);
+        let edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("EDIT"), None,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                self.s(42), self.s(43), w - self.s(64), self.s(24),
+                Some(self.menu), None, Some(inst), None,
+            ).unwrap_or_default()
+        };
+        unsafe {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.fonts.bold.0 .0 as usize)), Some(LPARAM(1)));
+            let _ = SetWindowTheme(edit, if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
+        }
+        crate::edit_side(edit);
+        let sel = if shown.is_empty() { -1 } else { 0 };
+        self.show_pop(Pop { kind: Kind::Palette { edit, all, shown }, sel, tag: 99, w, h }, p);
+        let _ = unsafe { SetFocus(Some(edit)) };
+    }
+
+    /// Re-filter TUI Command Palette rows on every keystroke (`EN_CHANGE`).
+    pub(super) fn pop_typed(&mut self) {
+        let engine_idx = self.set.engine;
+        let custom = self.set.custom_engine.clone();
+        let Some(p) = &mut self.pop else { return };
+        let Kind::Palette { edit, all, shown } = &mut p.kind else { return };
+        let q = win_text(*edit);
+        let qt = q.trim();
+        let mut next = crate::palette::filter_entries(all, qt, if qt.is_empty() { PALETTE_MAX } else { PALETTE_MAX - 1 });
+        if !qt.is_empty() {
+            let resolved = store::resolve_with_custom(qt, engine_idx, &custom);
+            next.push(crate::palette::PaletteEntry {
+                kind: "WEB",
+                title: format!("{} “{}”", tr("Cari di web"), qt),
+                detail: resolved,
+                key: "ENTER",
+                active: false,
+                action: crate::palette::PaletteAction::OpenUrl(qt.to_string()),
+            });
+        }
+        *shown = next;
+        p.sel = if shown.is_empty() { -1 } else { 0 };
+        let _ = unsafe { InvalidateRect(Some(self.menu), None, false) };
+    }
+
     fn show_pop(&mut self, pop: Pop, p: POINT) {
         let (w, h) = (pop.w, pop.h);
         // Dialogs with an EDIT box must not capture the mouse, so that the box can be clicked.
-        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. });
+        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. });
         self.hide_suggest();
         self.pop = Some(pop);
         unsafe {
@@ -2559,7 +2765,7 @@ impl App {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::Palette { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 _ => {}
@@ -2589,6 +2795,15 @@ impl App {
             Kind::AddMark { .. } | Kind::Rename { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
+            }
+            Kind::Palette { shown, .. } => {
+                let y0 = self.s(82);
+                let rh = self.s(41);
+                if x < self.s(10) || x > p.w - self.s(10) || y < y0 {
+                    return -1;
+                }
+                let i = ((y - y0) / rh) as usize;
+                if i < shown.len() { i as i32 } else { -1 }
             }
         }
     }
@@ -2673,6 +2888,38 @@ impl App {
             self.pop_closed = None;
             return;
         }
+        if let Some(Kind::Palette { shown, .. }) = self.pop.as_ref().map(|p| &p.kind) {
+            let act = shown.get(at as usize).map(|e| e.action.clone());
+            self.close_pop();
+            self.pop_closed = None;
+            if let Some(act) = act {
+                use crate::palette::PaletteAction;
+                match act {
+                    PaletteAction::Cmd(c) => self.command(c),
+                    PaletteAction::SwitchTab(idx) => {
+                        if idx < self.tabs.len() {
+                            self.activate(idx);
+                        }
+                    }
+                    PaletteAction::OpenUrl(raw) => {
+                        let u = store::resolve_with_custom(&raw, self.set.engine, &self.set.custom_engine);
+                        self.navigate(&u);
+                    }
+                    PaletteAction::ReopenClosed(idx) => {
+                        if idx < self.closed.len() {
+                            let (u, _) = self.closed.remove(idx);
+                            self.open_new(&u);
+                        }
+                    }
+                    PaletteAction::ToggleAdblock => self.set_option(TOGGLE, 0),
+                    PaletteAction::ToggleDarkWeb => self.handle(Ev::ToggleDarkWeb),
+                    PaletteAction::ToggleSideSlim => self.set_option(TOGGLE, 9),
+                    PaletteAction::Douse => self.handle(Ev::Douse),
+                    PaletteAction::SavePage => self.command(Cmd::SavePage),
+                }
+            }
+            return;
+        }
         if let Some(Kind::Rename { edit, group }) = self.pop.as_ref().map(|p| &p.kind) {
             let (ed, g) = (*edit, *group);
             if at == 1 {
@@ -2682,6 +2929,9 @@ impl App {
                     if !clean.is_empty() && clean != "default" {
                         self.switch_profile(&clean);
                     }
+                } else if g == CUSTOM_ENGINE {
+                    self.set.custom_engine = name.trim().to_string();
+                    self.save_settings();
                 } else if g == AWAKE_NEW {
                     if !name.trim().is_empty() && store::site_of(&name).is_none() {
                         self.modals.push(Modal::Msg("Alamat situsnya belum lengkap. Contoh: spotify.com".into()));
@@ -2733,6 +2983,28 @@ impl App {
 
     pub(super) fn pop_key(&mut self, vk: u16) {
         let Some(p) = &mut self.pop else { return };
+        if let Kind::Palette { shown, .. } = &p.kind {
+            match VIRTUAL_KEY(vk) {
+                VK_ESCAPE => return self.close_pop(),
+                VK_RETURN => {
+                    let sel = p.sel;
+                    if sel >= 0 {
+                        self.pop_choose(sel);
+                    }
+                    return;
+                }
+                VK_DOWN | VK_UP => {
+                    let n = shown.len() as i32;
+                    if n > 0 {
+                        let d = if VIRTUAL_KEY(vk) == VK_UP { -1 } else { 1 };
+                        p.sel = if p.sel < 0 && d < 0 { n - 1 } else { (p.sel + d).rem_euclid(n) };
+                    }
+                }
+                _ => return,
+            }
+            let _ = unsafe { InvalidateRect(Some(self.menu), None, false) };
+            return;
+        }
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE => return self.close_pop(),
             VK_RETURN | VK_SPACE => {
@@ -2756,7 +3028,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. } => p.sel = 1 - p.sel.clamp(0, 1),
             },
             _ => return,
         }
@@ -2868,6 +3140,7 @@ impl App {
             Kind::Rename { group, .. } => {
                 let (head, label, ok) = match *group {
                     PROFILE_NEW => (tr("Profil baru"), tr("Nama profil"), tr("Buat")),
+                    CUSTOM_ENGINE => (tr("Mesin pencari kustom"), tr("URL pencarian (mis. https://kagi.com/search?q={q})"), tr("Simpan")),
                     AWAKE_NEW => (tr("Situs yang tidak ditidurkan"), tr("Alamat situs, misalnya spotify.com"), tr("Tambah")),
                     MARK_NAME => (tr("Ganti nama bookmark"), tr("Nama"), tr("Simpan")),
                     FOLDER_NEW => (tr("Folder baru"), tr("Nama folder"), tr("Buat")),
@@ -2909,6 +3182,87 @@ impl App {
                     }
                     c.text(tr(if i == 1 { "Simpan" } else { "Batal" }), &b[i], &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
                 }
+            }
+            Kind::Palette { all, shown, .. } => {
+                let bg = if self.dark { 0x101218 } else { 0xf8fafc };
+                let border = if self.dark { 0x2c3240 } else { 0xcbd5e1 };
+                let input_bg = k.field;
+                let foot_bg = if self.dark { 0x0b0d12 } else { 0xf1f5f9 };
+                c.fill(&rect(0, 0, p.w, p.h), border);
+                c.fill(&inset(&rect(0, 0, p.w, p.h), 1), bg);
+                // Top crisp accent hairline
+                c.round2(&rect(1, 1, p.w - 2, s(3)), s(1), ga, gb);
+
+                // TUI Header bar: title badge on left + live RAM/tabs telemetry on right
+                c.text("LEVSERTUI  ·  COMMAND PALETTE", &rect(s(16), s(8), s(280), s(20)), &self.fonts.small, self.ac(), LEFT);
+                let telem = format!("{} MB RAM  ·  {} tabs  ·  v{}", self.mem_total(), self.tabs.len(), env!("CARGO_PKG_VERSION"));
+                c.text(&telem, &rect(p.w - s(260), s(8), s(244), s(20)), &self.fonts.small, k.dim, RIGHT);
+
+                // Search input well with crisp prompt chevron `>`
+                let well = rect(s(14), s(34), p.w - s(28), s(38));
+                c.round(&well, s(9), op(self.ac() & 0xffffff));
+                c.round(&inset(&well, 1), s(8), op(input_bg));
+                c.text(">", &rect(well.left + s(10), well.top, s(16), well.bottom - well.top), &self.fonts.bold, self.ac(), CENTER);
+
+                // Subtle separator below search box
+                c.fill(&rect(s(14), s(78), p.w - s(28), 1), border);
+
+                // Filtered TUI rows
+                let y0 = s(82);
+                let rh = s(41);
+                for (i, entry) in shown.iter().enumerate().take(PALETTE_MAX) {
+                    let y = y0 + i as i32 * rh;
+                    let r = rect(s(10), y, p.w - s(20), rh - s(3));
+                    let on = p.sel == i as i32;
+                    if on {
+                        let sel_bg = if self.dark { 0x1e222e } else { 0xe8eef6 };
+                        c.round(&r, s(8), op(sel_bg));
+                        c.round2(&rect(r.left, r.top + s(6), s(3), r.bottom - r.top - s(12)), s(2), ga, gb);
+                    }
+                    // Color-coded TUI category pill: [CMD], [TAB], [REC], [BM], [WEB]
+                    let badge_col = match entry.kind {
+                        "TAB" => 0x10b981,
+                        "REC" => 0xf59e0b,
+                        "BM" => 0x38bdf8,
+                        "WEB" => 0xa78bfa,
+                        _ => self.ac(),
+                    };
+                    let pill = rect(r.left + s(12), r.top + s(9), s(40), s(20));
+                    c.round(&pill, s(5), (if on { 0x44 } else { 0x24 } << 24) | (badge_col & 0xffffff));
+                    c.text(entry.kind, &pill, &self.fonts.small, badge_col, CENTER);
+
+                    // Right shortcut keycap chip
+                    let mut right_edge = r.right - s(12);
+                    if !entry.key.is_empty() {
+                        let kw = (c.text_width(entry.key, &self.fonts.small) + s(14)).max(s(36));
+                        let kr = rect(right_edge - kw, r.top + s(8), kw, s(22));
+                        let kbg = if on { k.hover } else { lerp(bg, k.hover, 0.55) };
+                        c.round(&kr, s(5), op(border));
+                        c.round(&inset(&kr, 1), s(4), op(kbg));
+                        c.text(entry.key, &kr, &self.fonts.small, if on { k.text } else { k.dim }, CENTER);
+                        right_edge = kr.left - s(10);
+                    }
+                    if entry.active {
+                        let dot = rect(right_edge - s(10), r.top + s(15), s(8), s(8));
+                        c.round(&dot, s(4), op(0x22c55e));
+                        right_edge = dot.left - s(8);
+                    }
+
+                    let tx = pill.right + s(12);
+                    let tw = (right_edge - tx).max(s(40));
+                    c.text(&entry.title, &rect(tx, r.top + s(2), tw, s(19)), &self.fonts.semi, k.text, LEFT);
+                    if !entry.detail.is_empty() {
+                        c.text(&entry.detail, &rect(tx, r.top + s(20), tw, s(16)), &self.fonts.small, k.dim, LEFT);
+                    }
+                }
+
+                // TUI Footer status bar
+                let fy = p.h - s(30);
+                c.fill(&rect(1, fy, p.w - 2, s(29)), foot_bg);
+                c.fill(&rect(1, fy, p.w - 2, 1), border);
+                c.text("↑↓ navigate   Enter run   Esc close   ·   !g !gh !yt !ddg !w !r", &rect(s(14), fy, p.w - s(110), s(29)), &self.fonts.small, k.dim, LEFT);
+                let count_txt = format!("{} / {}", shown.len(), all.len());
+                c.text(&count_txt, &rect(p.w - s(96), fy, s(82), s(29)), &self.fonts.small, self.ac(), RIGHT);
             }
             Kind::Ask(text, ok, ev, cancel) => {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);

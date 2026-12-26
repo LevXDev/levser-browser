@@ -198,10 +198,11 @@ impl App {
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
+        engine::DARK_WEB.set(set.dark_web);
         lang::set(set.lang);
         self.turn_around();
         engine::set_translate_cfg(&set.tr_lang, set.tr_quick);
-        self.tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay]
+        self.tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web]
             .map(|b| b as u8 as f32);
         self.set = set;
         self.sync_still();

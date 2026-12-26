@@ -10,6 +10,7 @@ mod icon;
 mod inspeksi;
 mod lang;
 mod media;
+mod palette;
 mod scene;
 mod shell;
 mod store;
@@ -232,11 +233,21 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
         delete_word(m.hwnd);
         return true;
     }
-    // Enter and Esc in a dialog's input box apply to the dialog, not to the box.
+    // Enter, Esc, Up, Down, Ctrl+K, and Ctrl+A in a dialog/palette input box apply to the popup.
     let key = VIRTUAL_KEY(m.wParam.0 as u16);
-    if m.message == WM_KEYDOWN && m.hwnd != edit && matches!(key, VK_RETURN | VK_ESCAPE) && is_edit(m.hwnd) {
-        dispatch(Ev::PopKey(key.0));
-        return true;
+    if m.message == WM_KEYDOWN && m.hwnd != edit && is_edit(m.hwnd) {
+        if matches!(key, VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) {
+            dispatch(Ev::PopKey(key.0));
+            return true;
+        }
+        if key == VK_K && down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) {
+            dispatch(Ev::PopKey(VK_ESCAPE.0));
+            return true;
+        }
+        if key == VK_A && down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) {
+            SendMessageW(m.hwnd, 0x00B1 /* EM_SETSEL */, Some(WPARAM(0)), Some(LPARAM(-1)));
+            return true;
+        }
     }
     if m.hwnd != hwnd && m.hwnd != edit {
         return false;
@@ -629,7 +640,10 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (x, y) = at_xy(hwnd, lp);
             dispatch(Ev::PopMove(x, y));
         }
-        WM_COMMAND if lp.0 != 0 && (wp.0 >> 16) as u32 == EN_CHANGE => edit_side(HWND(lp.0 as _)),
+        WM_COMMAND if lp.0 != 0 && (wp.0 >> 16) as u32 == EN_CHANGE => {
+            edit_side(HWND(lp.0 as _));
+            dispatch(Ev::PopTyped);
+        }
         WM_LBUTTONUP => {
             let (x, y) = at_xy(hwnd, lp);
             dispatch(Ev::PopClick(x, y));
@@ -717,6 +731,41 @@ pub fn pick_marks(owner: HWND) -> Option<PathBuf> {
 
 pub fn save_marks_as(owner: HWND) -> Option<PathBuf> {
     marks_dialog(owner, lang::tr("Ekspor bookmark"), true)
+}
+
+/// Native Windows Save As dialog for `Ctrl+S` Save Web Page.
+pub fn save_page_as(owner: HWND, suggested: &str) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let clean: String = suggested
+        .chars()
+        .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .take(96)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let base = if clean.is_empty() { "page" } else { &clean };
+    let fname = if base.to_ascii_lowercase().ends_with(".html") { base.to_string() } else { format!("{base}.html") };
+    for (d, c) in buf.iter_mut().zip(fname.encode_utf16()) {
+        *d = c;
+    }
+    let title = HSTRING::from("Save Web Page");
+    let filter: Vec<u16> = "Web Page (*.html)\0*.html;*.htm\0All Files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: w!("html"),
+        Flags: OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut o) }.as_bool() {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&buf[..n]).into())
 }
 
 // Written out here so that one more library feature does not have to be built.
