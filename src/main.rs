@@ -45,11 +45,21 @@ const COPY_ID: usize = 0x4c455653;
 
 fn main() {
     let mut private = false;
+    let mut detached = false;
+    let mut drop_pos: Option<(i32, i32)> = None;
     let mut url = None;
     let mut profile: Option<String> = None;
     for a in std::env::args().skip(1) {
         if a == "--private" {
             private = true;
+        } else if a == "--new-window" {
+            detached = true;
+        } else if let Some(pos) = a.strip_prefix("--pos=") {
+            if let Some((xs, ys)) = pos.split_once(',') {
+                if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
+                    drop_pos = Some((x, y));
+                }
+            }
         } else if let Some(p) = a.strip_prefix("--profile=") {
             if !p.is_empty() {
                 profile = Some(p.to_string());
@@ -67,18 +77,18 @@ fn main() {
         }
         // Warm up Brave's adblock-rust engine asynchronously so window startup stays instant.
         adblock::init_async(dir.clone());
-        // One normal window per data folder, so that histories do not overwrite each other.
+        // Primary normal window holds the mutex; detached windows (`--new-window`) share the same profile seamlessly.
         let mut h = DefaultHasher::new();
         dir.hash(&mut h);
         let tag = HSTRING::from(format!("Levser-{:016x}", h.finish()));
-        if !private {
+        if !private && !detached {
             let _mutex = CreateMutexW(None, false, &tag); // deliberately kept alive until the process ends
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 hand_over(&tag, url);
                 return;
             }
         }
-        if let Err(e) = run(dir, private, url, &tag) {
+        if let Err(e) = run(dir, private, detached, drop_pos, url, &tag) {
             fatal(&format!("Levser Browser failed to start.\n\n{e}"));
         }
     }
@@ -151,7 +161,14 @@ pub fn menu_mode(dark: bool) {
     }
 }
 
-unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -> windows::core::Result<()> {
+unsafe fn run(
+    dir: PathBuf,
+    private: bool,
+    detached: bool,
+    drop_pos: Option<(i32, i32)>,
+    url: Option<String>,
+    tag: &HSTRING,
+) -> windows::core::Result<()> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     gfx::startup();
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -175,7 +192,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);
-    if !private {
+    if !private && !detached {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
     }
     let edit = CreateWindowExW(
@@ -192,21 +209,40 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     for w in [popup, menu] {
         let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
     }
-    let app = App::new(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
+    let app = App::new(hwnd, edit, popup, menu, dir, private, detached, GetDpiForWindow(hwnd));
     APP.set(Some(app));
     // A tab has to exist first: ShowWindow triggers WM_SIZE immediately.
     APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
-    let big = APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
-        let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
-        // The monitor may have been unplugged: the title bar must stay reachable.
-        let bar = RECT { bottom: r.top + 40, ..r };
-        if r.right - r.left < 200 || r.bottom - r.top < 200 || MonitorFromRect(&bar, MONITOR_DEFAULTTONULL).is_invalid() {
-            return false;
+    let big = if let Some((px, py)) = drop_pos {
+        // Position detached window right where the user dropped the tab (works across multi-monitor setups!).
+        let mon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (ww, wh) = (1140 * dpi / 96, 740 * dpi / 96);
+        let (mut wx, mut wy, mut fw, mut fh) = (px - 220 * dpi / 96, py - 22 * dpi / 96, ww, wh);
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let wr = mi.rcWork;
+            fw = ww.min((wr.right - wr.left).max(480));
+            fh = wh.min((wr.bottom - wr.top).max(360));
+            wx = wx.clamp(wr.left, (wr.right - fw).max(wr.left));
+            wy = wy.clamp(wr.top, (wr.bottom - fh).max(wr.top));
         }
-        let wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: r, ..Default::default() };
-        let _ = SetWindowPlacement(hwnd, &wp);
-        p.4
-    });
+        let _ = SetWindowPos(hwnd, None, wx, wy, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
+        false
+    } else if detached {
+        false
+    } else {
+        APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
+            let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
+            // The monitor may have been unplugged: the title bar must stay reachable.
+            let bar = RECT { bottom: r.top + 40, ..r };
+            if r.right - r.left < 200 || r.bottom - r.top < 200 || MonitorFromRect(&bar, MONITOR_DEFAULTTONULL).is_invalid() {
+                return false;
+            }
+            let wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, showCmd: SW_HIDE.0 as u32, rcNormalPosition: r, ..Default::default() };
+            let _ = SetWindowPlacement(hwnd, &wp);
+            p.4
+        })
+    };
     // Apply WM_NCCALCSIZE: the default title bar disappears and the tab bar moves to the top.
     let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let _ = ShowWindow(hwnd, if big { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });

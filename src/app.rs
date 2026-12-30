@@ -143,6 +143,7 @@ pub enum Ev {
     CloseRight(u64),
     CloseLeft(u64),
     Duplicate(u64),
+    DetachTab(u64, Option<(i32, i32)>),
     Mute(u64),
     Pin(u64),
     Group(u64, u8),
@@ -327,7 +328,7 @@ enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, SettingsBtn, Omni, Tool(u8),
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
-    Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
+    Downloads, PickDns, Upgrade, CheckUpdate, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -473,6 +474,14 @@ impl Fonts {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Error(String),
+}
+
 pub struct App {
     hwnd: HWND,
     pub edit: HWND,
@@ -516,6 +525,10 @@ pub struct App {
     /// What is being pressed, and whether it has been dragged: releasing it is then no longer a click.
     held: RECT,
     dragged: bool,
+    /// Tab currently being torn out of the tab strip to detach into a new window.
+    pub(super) tear_tab: Option<u64>,
+    /// True when this window was opened via `--new-window` / tab tear-off (shares profile, skips overwriting sesi.json).
+    detached: bool,
     /// The address was just copied; the check mark goes away on the next click.
     pub(super) copied: bool,
     tab_w: i32,
@@ -583,6 +596,7 @@ pub struct App {
     /// The new version on offer, and whether its installer is being downloaded.
     news: Option<update::News>,
     fetching: bool,
+    pub(super) upd_state: UpdateState,
     upd: Option<std::sync::mpsc::Receiver<update::Msg>>,
     asked: Option<Instant>,
     exts: Vec<ext::Ext>,
@@ -695,7 +709,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
 }
 
 impl App {
-    pub fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
+    pub fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, detached: bool, dpi: u32) -> Self {
         let mut set: Settings = load(&dir, "pengaturan.json").unwrap_or_default();
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
         set.burn_min = set.burn_min.clamp(1, 240);
@@ -744,6 +758,8 @@ impl App {
             pressed: None,
             held: RECT::default(),
             dragged: false,
+            tear_tab: None,
+            detached,
             copied: false,
             tab_w: 1,
             scroll: 0,
@@ -796,6 +812,7 @@ impl App {
             last_sync: None,
             news: None,
             fetching: false,
+            upd_state: UpdateState::Idle,
             upd: None,
             asked: None,
             exts: vec![],
@@ -827,7 +844,7 @@ impl App {
     }
 
     pub fn start(&mut self, url: Option<String>) {
-        let sess = if self.private || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
+        let sess = if self.private || self.detached || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
         if let Some(s) = sess {
             for t in &s.tabs {
                 let i = self.add_tab(&t.url, &t.title);
@@ -846,7 +863,7 @@ impl App {
             self.add_tab(own.as_deref().unwrap_or("levser://home"), "");
         }
         self.activate(self.active);
-        if !self.private && !self.set.welcomed {
+        if !self.private && !self.detached && !self.set.welcomed {
             self.intro_start();
         }
         self.sync();
@@ -1181,6 +1198,20 @@ impl App {
         }
     }
 
+    /// Manual check triggered by the user from Settings or Ctrl+K Command Palette.
+    pub(super) fn check_update_now(&mut self) {
+        if self.fetching || matches!(self.upd_state, UpdateState::Checking) || crate::store::package().is_some() {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        if let Some((api, trusted)) = update::source() {
+            self.upd_state = UpdateState::Checking;
+            self.update_job(move || Some(update::check_manual(&api, &trusted)));
+        } else {
+            self.upd_state = UpdateState::Error("Update repository not configured".into());
+        }
+    }
+
     fn upgrade(&mut self) {
         let (Some(n), false) = (self.news.clone(), self.fetching) else { return };
         if self.dl_running() {
@@ -1201,7 +1232,17 @@ impl App {
         let Some(m) = self.upd.as_ref().and_then(|r| r.try_recv().ok()) else { return };
         let fail = |e: String| Modal::Msg(format!("{}\n\n{e}", tr("Pembaruan gagal. Coba lagi nanti.")));
         match m {
-            update::Msg::News(n) => self.news = Some(n),
+            update::Msg::News(n) => {
+                self.upd_state = UpdateState::Idle;
+                self.news = Some(n);
+            }
+            update::Msg::UpToDate(v) => {
+                self.news = None;
+                self.upd_state = UpdateState::UpToDate(v);
+            }
+            update::Msg::CheckFailed(e) => {
+                self.upd_state = UpdateState::Error(e);
+            }
             update::Msg::Ready(setup) => {
                 // The installer waits for Levser to close, replaces this exe, then opens it again.
                 self.fetching = false;
@@ -1213,8 +1254,40 @@ impl App {
             }
             update::Msg::Failed(e) => {
                 self.fetching = false;
+                self.upd_state = UpdateState::Error(e.clone());
                 self.modals.push(fail(e));
             }
+        }
+    }
+
+    /// Detach a tab into its own independent Levser Browser window (supports multi-monitor drop position!).
+    pub(super) fn detach_tab(&mut self, id: u64, screen_pos: Option<(i32, i32)>) {
+        let Some(i) = self.index(id) else { return };
+        let url = {
+            let t = &self.tabs[i];
+            t.page.info().map_or_else(
+                || if t.url.is_empty() { "levser://home".to_string() } else { t.url.clone() },
+                |p| p.1.to_string(),
+            )
+        };
+        let profile = self.current_profile();
+        let res = std::env::current_exe().and_then(|exe| {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--new-window");
+            if self.private {
+                cmd.arg("--private");
+            }
+            if !profile.is_empty() && profile != "default" {
+                cmd.arg(format!("--profile={profile}"));
+            }
+            if let Some((x, y)) = screen_pos {
+                cmd.arg(format!("--pos={x},{y}"));
+            }
+            cmd.arg(&url);
+            cmd.spawn()
+        });
+        if res.is_ok() && self.tabs.len() > 1 {
+            self.close(i, true);
         }
     }
 
@@ -1435,11 +1508,15 @@ impl App {
         if self.private {
             return;
         }
-        self.save_place();
         if self.history_dirty {
             self.history_dirty =
                 !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
         }
+        // Detached secondary windows share bookmarks & history, but never clobber the main window's session or placement.
+        if self.detached {
+            return;
+        }
+        self.save_place();
         // Ember tabs are never written to disk.
         let s = Session {
             tabs: self
@@ -1803,6 +1880,7 @@ impl App {
                     self.open_with(&u, burn);
                 }
             }
+            Ev::DetachTab(id, pos) => self.detach_tab(id, pos),
             Ev::Mute(id) => {
                 if let Some(i) = self.index(id) {
                     let t = &mut self.tabs[i];
@@ -2767,7 +2845,9 @@ impl App {
                 changed = true;
             }
         }
-        if over && changed {
+        let m = unsafe { GetLocalTime() }.wMinute;
+        let minute_tick = m != std::mem::replace(&mut self.minute, m);
+        if over && (changed || (minute_tick && quiet)) {
             engine::trim_memory(self.env.as_ref());
         }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {
@@ -2777,8 +2857,7 @@ impl App {
             self.thumbs.clear();
             self.own_thumb = None;
         }
-        let m = unsafe { GetLocalTime() }.wMinute;
-        if m != std::mem::replace(&mut self.minute, m) && self.tabs[self.active].page == Page::Home {
+        if minute_tick && self.tabs[self.active].page == Page::Home {
             changed = true;
         }
         changed
@@ -3160,6 +3239,13 @@ impl App {
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) {
+        if let Some(id) = self.tear_tab.take() {
+            self.pressed = None;
+            let mut pt = POINT::default();
+            let pos = unsafe { GetCursorPos(&mut pt).is_ok() }.then_some((pt.x, pt.y));
+            self.detach_tab(id, pos);
+            return;
+        }
         if self.drop_drag() {
             return;
         }
@@ -3218,6 +3304,7 @@ impl App {
             Hit::Set(key, v) => self.set_option(key, v),
             Hit::Downloads => self.toggle_page(Page::Downloads),
             Hit::Upgrade => self.upgrade(),
+            Hit::CheckUpdate => self.check_update_now(),
             Hit::NoNews => self.news = None,
             Hit::PickDns => self.handle(Ev::Section(7)),
             Hit::Dl(i, what) => self.dl_act(i, what),
@@ -3257,6 +3344,32 @@ impl App {
 
     fn mouse_move(&mut self, x: i32, y: i32, left: bool) -> bool {
         if let (true, Some(Hit::Tab(id))) = (left, self.pressed) {
+            let torn_out = if self.set.side_tabs {
+                x > self.content.left + self.s(42) || x < -self.s(28)
+            } else {
+                y > self.tool_y() + self.s(24) || y < -self.s(28)
+            };
+            if torn_out {
+                // Single-tab window: hand off smoothly to native Windows window-move (glides onto any monitor!).
+                if self.tabs.len() == 1 {
+                    self.pressed = None;
+                    self.tear_tab = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                        SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+                    }
+                    return true;
+                }
+                let changed = self.tear_tab != Some(id);
+                self.tear_tab = Some(id);
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                        SetCursor(Some(cur));
+                    }
+                }
+                return changed;
+            }
+            let cleared_tear = self.tear_tab.take().is_some();
             let at = if self.set.side_tabs { (y - self.content.top - self.s(46) + self.side_scroll).max(0) / self.s(37) } else { (x - self.s(10)) / self.tab_w.max(1) };
             let to = at.clamp(0, self.tabs.len() as i32 - 1) as usize;
             if let Some(from) = self.index(id).filter(|f| *f != to) {
@@ -3265,6 +3378,11 @@ impl App {
                 self.active = to;
                 return true;
             }
+            if cleared_tear {
+                return true;
+            }
+        } else if !left && self.tear_tab.take().is_some() {
+            return true;
         }
         if let (true, Some(p @ (Hit::Group(_) | Hit::Mark(_) | Hit::Folder(_) | Hit::Row(_)))) = (left, self.pressed) {
             if self.drag(p, x, y) {

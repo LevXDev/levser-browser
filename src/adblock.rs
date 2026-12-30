@@ -1,7 +1,8 @@
 //! Brave `adblock-rust` integration for Levser Browser.
 //!
 //! Uses `adblock::Engine` (from https://github.com/brave/adblock-rust) with:
-//! - Built-in curated EasyList / EasyPrivacy / Peter Lowe ABP filter rules (`assets/filters.txt`)
+//! - Full official EasyList + EasyPrivacy + uBlock Origin (Filters, Quick Fixes, Privacy, Unbreak) + Peter Lowe
+//!   rule bundle compressed in `assets/filters.gz` (`154,000+` rules)
 //! - Optional user filter lists placed in `<data_dir>/adblock/*.txt`
 //! - Fast binary `.dat` engine caching in `<data_dir>/adblock/` for near-instant startup
 //! - Zero-lag background initialization so the browser window opens immediately.
@@ -9,13 +10,22 @@
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::Engine;
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-static BUILTIN_FILTERS: &str = include_str!("../assets/filters.txt");
+static BUILTIN_FILTERS_GZ: &[u8] = include_bytes!("../assets/filters.gz");
 static ENGINE: OnceLock<RwLock<Engine>> = OnceLock::new();
 static RULE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn decompress_builtin_filters() -> String {
+    let mut dec = GzDecoder::new(BUILTIN_FILTERS_GZ);
+    let mut text = String::with_capacity(4_500_000);
+    let _ = dec.read_to_string(&mut text);
+    text
+}
 
 fn build_engine(extra_dir: Option<&Path>) -> (Engine, usize) {
     let mut filter_set = FilterSet::new(false);
@@ -27,8 +37,9 @@ fn build_engine(extra_dir: Option<&Path>) -> (Engine, usize) {
             .filter(|l| !l.is_empty() && !l.starts_with('!') && !l.starts_with('['))
             .count()
     };
-    count += count_lines(BUILTIN_FILTERS);
-    filter_set.add_filter_list(BUILTIN_FILTERS.to_string(), ParseOptions::default());
+    let builtin = decompress_builtin_filters();
+    count += count_lines(&builtin);
+    filter_set.add_filter_list(builtin, ParseOptions::default());
 
     // Load any additional user-supplied EasyList/EasyPrivacy/uBlock `.txt` lists from `<data_dir>/adblock/`.
     if let Some(dir) = extra_dir {
@@ -62,7 +73,11 @@ fn cache_signature(extra_dir: &Path) -> String {
 
     let mut h = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
-    BUILTIN_FILTERS.len().hash(&mut h);
+    BUILTIN_FILTERS_GZ.len().hash(&mut h);
+    if BUILTIN_FILTERS_GZ.len() >= 64 {
+        BUILTIN_FILTERS_GZ[..32].hash(&mut h);
+        BUILTIN_FILTERS_GZ[BUILTIN_FILTERS_GZ.len() - 32..].hash(&mut h);
+    }
     if let Ok(entries) = std::fs::read_dir(extra_dir) {
         let mut items: Vec<(String, u64, u64)> = entries
             .flatten()
@@ -88,7 +103,7 @@ fn cache_signature(extra_dir: &Path) -> String {
         items.sort();
         items.hash(&mut h);
     }
-    format!("v1-{:016x}", h.finish())
+    format!("v2-{:016x}", h.finish())
 }
 
 fn load_or_build(data_dir: &Path) -> (Engine, usize) {
@@ -153,7 +168,7 @@ pub fn rule_count() -> usize {
 }
 
 /// Evaluate a network request with Brave's `adblock-rust` engine.
-pub fn should_block(url: &str, source_url: &str, resource_type: &str) -> bool {
+pub fn should_block(url: &str, source_url: &str, resource_type: &str, method: &str) -> bool {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return false;
     }
@@ -162,7 +177,8 @@ pub fn should_block(url: &str, source_url: &str, resource_type: &str) -> bool {
     } else {
         url
     };
-    let Ok(req) = Request::new(url, src, resource_type, "get") else {
+    let m = if method.is_empty() { "get" } else { method };
+    let Ok(req) = Request::new(url, src, resource_type, m) else {
         return false;
     };
     let Ok(guard) = get_engine().read() else {
@@ -181,7 +197,15 @@ pub fn cosmetic_css(page_url: &str) -> Option<String> {
     if res.hide_selectors.is_empty() {
         return None;
     }
-    let selectors: Vec<&str> = res.hide_selectors.iter().map(String::as_str).collect();
+    let selectors: Vec<&str> = res
+        .hide_selectors
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && !s.contains(":style(") && !s.contains(":remove(") && !s.contains(":has-text(") && !s.contains(":xpath(") && !s.contains(":upward(") && !s.contains(":matches-"))
+        .collect();
+    if selectors.is_empty() {
+        return None;
+    }
     Some(format!("{}{{display:none!important}}", selectors.join(",")))
 }
 
@@ -191,30 +215,81 @@ mod tests {
 
     #[test]
     fn brave_engine_blocks_ads_and_trackers() {
+        // Contextual ads (AdSense, DoubleClick, Yandex Direct)
         assert!(should_block(
             "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
             "https://example.com/",
-            "script"
+            "script",
+            "get"
         ));
         assert!(should_block(
             "https://ad.doubleclick.net/ddm/ad.js",
             "https://news.example.com/article",
-            "script"
+            "script",
+            "get"
         ));
         assert!(should_block(
-            "https://www.google-analytics.com/analytics.js",
-            "https://example.com/",
-            "script"
+            "https://yandex.ru/ads/system/context.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
         ));
+        // Analytics & Error monitoring (GA, Yandex Metrica, Hotjar, Sentry, Bugsnag)
+        assert!(should_block(
+            "https://www.google-analytics.com/analytics.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
+        ));
+        assert!(should_block(
+            "https://mc.yandex.ru/metrika/tag.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
+        ));
+        assert!(should_block(
+            "https://static.hotjar.com/c/hotjar-12345.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
+        ));
+        assert!(should_block(
+            "https://browser.sentry-cdn.com/7.0.0/bundle.min.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
+        ));
+        assert!(should_block(
+            "https://d2wy8f7a9ursnm.cloudfront.net/v7/bugsnag.min.js",
+            "https://adblock-tester.com/",
+            "script",
+            "get"
+        ));
+        // First-party banners on adblock-tester.com (Static + GIF)
+        assert!(should_block(
+            "https://adblock-tester.com/banners/static_banner.jpg",
+            "https://adblock-tester.com/",
+            "image",
+            "get"
+        ));
+        assert!(should_block(
+            "https://adblock-tester.com/banners/gif_banner.gif",
+            "https://adblock-tester.com/",
+            "image",
+            "get"
+        ));
+        // YouTube ad endpoints & subdocuments
         assert!(should_block(
             "https://www.youtube.com/api/stats/ads?v=123",
             "https://www.youtube.com/watch?v=123",
-            "xmlhttprequest"
+            "xmlhttprequest",
+            "get"
         ));
         assert!(should_block(
-            "https://cdn.example-ads.com/ads/banner-top.png",
-            "https://mysite.org/",
-            "image"
+            "https://googleads.g.doubleclick.net/pagead/html/r2026/ad.html",
+            "https://example.com/",
+            "subdocument",
+            "get"
         ));
     }
 
@@ -223,29 +298,42 @@ mod tests {
         assert!(!should_block(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://www.youtube.com/",
-            "document"
+            "document",
+            "get"
+        ));
+        assert!(!should_block(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "xmlhttprequest",
+            "post"
         ));
         assert!(!should_block(
             "https://accounts.google.com/v3/signin/identifier",
             "https://accounts.google.com/",
-            "script"
+            "script",
+            "get"
         ));
         assert!(!should_block(
             "https://clients2.google.com/service/update2/crx?response=redirect&x=id%3Dabc",
             "https://chromewebstore.google.com/",
-            "other"
+            "other",
+            "get"
         ));
         assert!(!should_block(
-            "https://github.com/LevXDev/codex-auto-handover",
+            "https://github.com/LevXDev/levser-browser",
             "https://github.com/",
-            "document"
+            "document",
+            "get"
         ));
-        assert!(rule_count() > 3000);
+        assert!(rule_count() > 140_000, "expected full EasyList+EasyPrivacy+uBO rules, got {}", rule_count());
     }
 
     #[test]
     fn brave_engine_cosmetic_rules() {
-        let css = cosmetic_css("https://www.youtube.com/watch?v=123").unwrap_or_default();
-        assert!(css.contains("#masthead-ad") || css.contains("ytd-ad-slot-renderer"));
+        let yt_css = cosmetic_css("https://www.youtube.com/watch?v=123").unwrap_or_default();
+        assert!(yt_css.contains("#masthead-ad") || yt_css.contains("ytd-ad-slot-renderer"));
+        let tester_css = cosmetic_css("https://adblock-tester.com/").unwrap_or_default();
+        assert!(tester_css.contains("embed[width=\"240\"]"));
+        assert!(tester_css.contains("object[width=\"240\"]"));
     }
 }

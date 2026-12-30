@@ -12,6 +12,8 @@ pub struct News {
 
 pub enum Msg {
     News(News),
+    UpToDate(String),
+    CheckFailed(String),
     Ready(PathBuf),
     Failed(String),
 }
@@ -44,17 +46,49 @@ fn newer(new: &str, now: &str) -> bool {
 
 /// The latest release, when it is newer than this version and its installer has a digest.
 pub fn check(api: &str, trusted: &str) -> Option<News> {
-    let raw = http("GET", api, "Accept: application/vnd.github+json", &[]).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let tag = v.get("tag_name")?.as_str()?;
-    if !newer(tag, env!("CARGO_PKG_VERSION")) {
-        return None;
+    match check_manual(api, trusted) {
+        Msg::News(n) => Some(n),
+        _ => None,
     }
-    let a = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(SETUP))?;
-    let url = a.get("browser_download_url")?.as_str()?;
-    let sha = a.get("digest")?.as_str()?.strip_prefix("sha256:")?;
-    let ok = url.to_ascii_lowercase().starts_with(&trusted.to_ascii_lowercase());
-    ok.then(|| News { version: tag.trim_start_matches(['v', 'V']).into(), url: url.into(), sha: sha.to_ascii_lowercase() })
+}
+
+/// Interactive check invoked from Settings or Command Palette: reports News, UpToDate, or CheckFailed.
+pub fn check_manual(api: &str, trusted: &str) -> Msg {
+    let raw = match http("GET", api, "Accept: application/vnd.github+json", &[]) {
+        Ok(b) => b,
+        Err(e) => return Msg::CheckFailed(e),
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Msg::CheckFailed("Invalid GitHub response".into());
+    };
+    let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) else {
+        return Msg::CheckFailed("Missing release tag".into());
+    };
+    let ver = tag.trim_start_matches(['v', 'V']).to_string();
+    if !newer(tag, env!("CARGO_PKG_VERSION")) {
+        return Msg::UpToDate(env!("CARGO_PKG_VERSION").to_string());
+    }
+    let Some(a) = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(SETUP)))
+    else {
+        return Msg::CheckFailed(format!("Release v{ver} is still building on GitHub Actions"));
+    };
+    let Some(url) = a.get("browser_download_url").and_then(|u| u.as_str()) else {
+        return Msg::CheckFailed("Missing installer URL".into());
+    };
+    let Some(sha) = a.get("digest").and_then(|d| d.as_str()).and_then(|d| d.strip_prefix("sha256:")) else {
+        return Msg::CheckFailed("Missing SHA-256 digest".into());
+    };
+    if !url.to_ascii_lowercase().starts_with(&trusted.to_ascii_lowercase()) {
+        return Msg::CheckFailed("Untrusted download host".into());
+    }
+    Msg::News(News {
+        version: ver,
+        url: url.into(),
+        sha: sha.to_ascii_lowercase(),
+    })
 }
 
 /// Download the installer into `dir`. A file whose digest does not match is never written.

@@ -14,6 +14,8 @@ pub enum PaletteAction {
     ToggleSideSlim,
     Douse,
     SavePage,
+    DetachTab,
+    CheckUpdate,
 }
 
 #[derive(Clone, Debug)]

@@ -134,11 +134,12 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool) -> Res<()> {
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         // Ultra-low-RAM Chromium tuning:
-        // - --process-per-site + --renderer-process-limit=6 caps runaway renderer process spawning.
+        // - --process-per-site + --renderer-process-limit=4 caps runaway renderer process spawning.
+        // - --js-flags=--max-old-space-size=256 keeps heavy SPAs (TikTok, Gmail) from ballooning RAM.
         // - BackForwardCache limited to 1 page per tab for 60s to keep RAM tight.
-        // - MSE media buffers capped at 40 MB video / 4 MB audio (down from 150 MB).
+        // - MSE media buffers capped at 32 MB video / 4 MB audio (down from 150 MB).
         // - Disables unused background telemetry/networking/components/MediaRouter.
-        let mut args = "--process-per-site --renderer-process-limit=6 --mse-video-buffer-size-limit-mb=40 --mse-audio-buffer-size-limit-mb=4 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-breakpad --disable-sync --no-pings --disable-features=msWebOOUI,msPdfOOUI,InterestFeedContentSuggestions,OptimizationHints,TranslateUI,MediaRouter --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/1/foreground_cache_size/1,BackForwardCacheTimeToLiveControl:time_to_live_seconds/60".to_string();
+        let mut args = "--process-per-site --renderer-process-limit=4 --js-flags=--max-old-space-size=256 --mse-video-buffer-size-limit-mb=32 --mse-audio-buffer-size-limit-mb=4 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-breakpad --disable-sync --no-pings --disable-features=msWebOOUI,msPdfOOUI,InterestFeedContentSuggestions,OptimizationHints,TranslateUI,MediaRouter --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/1/foreground_cache_size/1,BackForwardCacheTimeToLiveControl:time_to_live_seconds/60".to_string();
         if let Ok(extra) = std::env::var("LEVSER_ARGS").or_else(|_| std::env::var("MADIFY_ARGS")) {
             args = extra; // for comparing engine settings
         }
@@ -433,7 +434,7 @@ impl View {
                                 let page_url = read(|p| w.Source(p));
                                 if let Some(css) = crate::adblock::cosmetic_css(&page_url) {
                                     let js = format!(
-                                        "(()=>{{try{{if(document.getElementById('levser-cosmetic'))return;const s=document.createElement('style');s.id='levser-cosmetic';s.textContent={};(document.head||document.documentElement).appendChild(s);}}catch(e){{}}}})()",
+                                        "(()=>{{try{{let s=document.getElementById('levser-cosmetic');if(!s){{s=document.createElement('style');s.id='levser-cosmetic';(document.head||document.documentElement).appendChild(s);}}s.textContent={};}}catch(e){{}}}})()",
                                         serde_json::json!(css)
                                     );
                                     let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
@@ -545,29 +546,49 @@ impl View {
                         return a.SetResponse(&r);
                     }
                     if ADBLOCK.get()
-                        && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                        && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
                         && (uri.starts_with("http://") || uri.starts_with("https://"))
+                        && !is_trusted_static_cdn(&uri)
                     {
-                        let source_url = w
+                        let headers = req.Headers().ok();
+                        let sec_dest = headers
                             .as_ref()
-                            .map(|w| read(|p| w.Source(p)))
-                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                            .unwrap_or_else(|| {
-                                req.Headers()
-                                    .ok()
-                                    .map(|h| read(|p| h.GetHeader(windows::core::w!("Referer"), p)))
-                                    .unwrap_or_default()
-                            });
-                        if crate::adblock::should_block(&uri, &source_url, adblock_resource_type(ctx)) {
-                            let r = env.CreateWebResourceResponse(
-                                None,
-                                403,
-                                &HSTRING::from("Blocked"),
-                                &HSTRING::new(),
-                            )?;
-                            a.SetResponse(&r)?;
-                            BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
-                            return Ok(());
+                            .map(|h| read(|p| h.GetHeader(windows::core::w!("Sec-Fetch-Dest"), p)))
+                            .unwrap_or_default();
+                        let res_type = if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                            match sec_dest.as_str() {
+                                "iframe" | "frame" | "fencedframe" => Some("subdocument"),
+                                "object" | "embed" => Some("object"),
+                                _ => None, // never block main-frame user navigation
+                            }
+                        } else if sec_dest == "object" || sec_dest == "embed" {
+                            Some("object")
+                        } else {
+                            Some(adblock_resource_type(ctx))
+                        };
+                        if let Some(res_type) = res_type {
+                            let source_url = w
+                                .as_ref()
+                                .map(|w| read(|p| w.Source(p)))
+                                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                                .unwrap_or_else(|| {
+                                    headers
+                                        .as_ref()
+                                        .map(|h| read(|p| h.GetHeader(windows::core::w!("Referer"), p)))
+                                        .unwrap_or_default()
+                                });
+                            let method = read(|p| req.Method(p)).to_ascii_lowercase();
+                            if crate::adblock::should_block(&uri, &source_url, res_type, &method) {
+                                let r = env.CreateWebResourceResponse(
+                                    None,
+                                    403,
+                                    &HSTRING::from("Blocked"),
+                                    &HSTRING::new(),
+                                )?;
+                                a.SetResponse(&r)?;
+                                BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                                return Ok(());
+                            }
                         }
                     }
                     let media = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
@@ -1146,34 +1167,219 @@ const v=all.filter(v=>v.readyState>0).sort((a,b)=>(a.paused-b.paused)||size(b)-s
 if(!v)return 'none';v.disablePictureInPicture=false;
 try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()"#;
 
-/// The page side of the ad blocker, Brave style: hide common ad units on EVERY site, and on YouTube remove video
-/// ads from the player API response (adPlacements/adSlots/playerAds) before the player reads it, then skip any ad
-/// that still slipped through. Spotify audio ads cannot be removed from here because they are mixed with the music
-/// in the same channel; its ad slots are hidden.
+/// The page side of the ad blocker, Brave + uBlock Origin style:
+/// - On YouTube: strips `adPlacements` / `adSlots` / `playerAds` / enforcement popups / Shorts ads from
+///   `ytInitialPlayerResponse`, `ytInitialData`, `JSON.parse`, `window.fetch` (`/youtubei/v1/player`, `get_watch`,
+///   `next`, `browse`, `search`, `reel`), and `XMLHttpRequest` BEFORE the player reads them; blocks iframe bypasses
+///   & `onAbnormalityDetected`; and uses a MutationObserver fast-skipper that restores the user's real mute & speed.
+/// - On every site: mounts clean cosmetic hiding CSS via `adoptedStyleSheets` before first paint.
 const ADCLEAN: &str = r#"(()=>{try{
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
 if(yt){
- var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
- var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.playerResponse);};
- try{var _y;Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _y;},set:function(v){try{scrub(v);}catch(e){}_y=v;}});}catch(e){}
- try{var JP=JSON.parse;JSON.parse=function(){var r=JP.apply(this,arguments);try{if(has(r))scrub(r);}catch(e){}return r;};}catch(e){}
- try{var RJ=Response.prototype.json;Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(has(r))scrub(r);}catch(e){}return r;});};}catch(e){}
+ var AD_ITEM_KEYS=["adSlotRenderer","inFeedAdLayoutRenderer","promotedSparklesWebRenderer","promotedSparklesTextSearchRenderer","bannerPromoRenderer","statementBannerRenderer","brandVideoSingletonRenderer","primetimePromoRenderer","displayAdRenderer","companionSlotRenderer","actionCompanionAdRenderer","videoDisplayFullButtonedRenderer"];
+ var isAdItem=function(x){
+  if(!x||typeof x!=="object")return false;
+  for(var i=0;i<AD_ITEM_KEYS.length;i++)if(AD_ITEM_KEYS[i] in x)return true;
+  if(x.richItemRenderer&&x.richItemRenderer.content&&isAdItem(x.richItemRenderer.content))return true;
+  if(x.command&&x.command.reelWatchEndpoint&&x.command.reelWatchEndpoint.adClientParams&&x.command.reelWatchEndpoint.adClientParams.isAd)return true;
+  return false;
+ };
+ var scrub=function(o,depth){
+  if(!o||typeof o!=="object"||(depth||0)>14)return o;
+  var d=(depth||0)+1;
+  if(Array.isArray(o)){
+   for(var i=o.length-1;i>=0;i--){
+    if(isAdItem(o[i])){o.splice(i,1);}else{scrub(o[i],d);}
+   }
+   return o;
+  }
+  if("adPlacements" in o)o.adPlacements=[];
+  if("adSlots" in o)o.adSlots=[];
+  if("playerAds" in o)o.playerAds=[];
+  if("adBreakHeartbeatParams" in o)delete o.adBreakHeartbeatParams;
+  if("adBreakParams" in o)delete o.adBreakParams;
+  if("adParams" in o)delete o.adParams;
+  if("legacyImportant" in o)delete o.legacyImportant;
+  if(o.auxiliaryUi&&o.auxiliaryUi.messageRenderers){
+   delete o.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel;
+   delete o.auxiliaryUi.messageRenderers.enforcementMessageViewModel;
+  }
+  if(o.playabilityStatus&&o.playabilityStatus.errorScreen&&o.playabilityStatus.errorScreen.playerErrorMessageRenderer){
+   var sub=JSON.stringify(o.playabilityStatus.errorScreen.playerErrorMessageRenderer);
+   if(sub.indexOf("enforcement")>=0||sub.indexOf("ad_blocker")>=0||sub.indexOf("3037019")>=0){
+    delete o.playabilityStatus.errorScreen;
+   }
+  }
+  if(o.playerResponse)scrub(o.playerResponse,d);
+  if(o.response)scrub(o.response,d);
+  if(o.endpoint&&o.endpoint.watchEndpoint&&o.endpoint.watchEndpoint.unserializedPrefetchData&&o.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse){
+   scrub(o.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse,d);
+  }
+  if(o.entries&&Array.isArray(o.entries))scrub(o.entries,d);
+  if(o.contents)scrub(o.contents,d);
+  if(o.onResponseReceivedEndpoints)scrub(o.onResponseReceivedEndpoints,d);
+  if(o.onResponseReceivedActions)scrub(o.onResponseReceivedActions,d);
+  if(o.twoColumnBrowseResultsRenderer)scrub(o.twoColumnBrowseResultsRenderer,d);
+  if(o.twoColumnWatchNextResults)scrub(o.twoColumnWatchNextResults,d);
+  if(o.twoColumnSearchResultsRenderer)scrub(o.twoColumnSearchResultsRenderer,d);
+  if(o.primaryContents)scrub(o.primaryContents,d);
+  if(o.secondaryResults)scrub(o.secondaryResults,d);
+  if(o.sectionListRenderer)scrub(o.sectionListRenderer,d);
+  if(o.richGridRenderer)scrub(o.richGridRenderer,d);
+  if(o.itemSectionRenderer)scrub(o.itemSectionRenderer,d);
+  if(o.tabs&&Array.isArray(o.tabs))scrub(o.tabs,d);
+  if(o.tabRenderer&&o.tabRenderer.content)scrub(o.tabRenderer.content,d);
+  if(o.results)scrub(o.results,d);
+  return o;
+ };
+ var scrubText=function(txt){
+  if(typeof txt!=="string"||txt.length<20)return txt;
+  if(txt.indexOf("adPlacements")<0&&txt.indexOf("adSlots")<0&&txt.indexOf("playerAds")<0&&txt.indexOf("adSlotRenderer")<0&&txt.indexOf("Enforcement")<0&&txt.indexOf("adClientParams")<0)return txt;
+  try{
+   var p=origParse(txt);
+   scrub(p,0);
+   return JSON.stringify(p);
+  }catch(e){
+   return txt.replace(/"adPlacements"/g,'"no_ads"').replace(/"adSlots"/g,'"no_ads"').replace(/"playerAds"/g,'"no_ads"');
+  }
+ };
+ var YT_API=/\/youtubei\/v1\/(player|get_watch|next|browse|search|reel\/)|\/watch\?|\/playlist\?/;
+ // 1. Initial inline SSR player & feed objects
+ try{
+  var _yp;
+  Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _yp;},set:function(v){try{scrub(v,0);}catch(e){}_yp=v;}});
+ }catch(e){}
+ try{
+  var _yd;
+  Object.defineProperty(window,"ytInitialData",{configurable:true,get:function(){return _yd;},set:function(v){try{scrub(v,0);}catch(e){}_yd=v;}});
+ }catch(e){}
+ // 2. JSON.parse trap (handles objects AND batch arrays)
+ var origParse=JSON.parse;
+ var patchedParse=function(){
+  var r=origParse.apply(this,arguments);
+  try{if(r&&typeof r==="object")scrub(r,0);}catch(e){}
+  return r;
+ };
+ try{JSON.parse=patchedParse;}catch(e){}
+ // 3. window.fetch trap (handles .text(), .json(), .arrayBuffer() uniformly)
+ var origFetch=window.fetch;
+ var patchedFetch=function(input,init){
+  var url=typeof input==="string"?input:(input&&input.url)||"";
+  var pr=origFetch.apply(this,arguments);
+  if(!YT_API.test(url))return pr;
+  return pr.then(function(res){
+   try{
+    if(!res||!res.ok)return res;
+    var ct=(res.headers&&res.headers.get("content-type"))||"";
+    if(ct.indexOf("json")<0&&ct.indexOf("text")<0)return res;
+    return res.clone().text().then(function(txt){
+     var clean=scrubText(txt);
+     if(clean===txt)return res;
+     return new Response(clean,{status:res.status,statusText:res.statusText,headers:res.headers});
+    }).catch(function(){return res;});
+   }catch(e){return res;}
+  });
+ };
+ try{window.fetch=patchedFetch;}catch(e){}
+ // 4. Response.prototype.json trap (belt-and-suspenders)
+ try{
+  var RJ=Response.prototype.json;
+  Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(r&&typeof r==="object")scrub(r,0);}catch(e){}return r;});};
+ }catch(e){}
+ // 5. XMLHttpRequest trap
+ try{
+  var XO=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(m,u){this._levUrl=typeof u==="string"?u:String(u||"");this._levScrubbed=null;return XO.apply(this,arguments);};
+  var xrt=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,"responseText");
+  if(xrt&&xrt.get){
+   Object.defineProperty(XMLHttpRequest.prototype,"responseText",{configurable:true,get:function(){
+    var raw=xrt.get.call(this);
+    if(this.readyState===4&&this._levUrl&&YT_API.test(this._levUrl)){
+     if(this._levScrubbed===null)this._levScrubbed=scrubText(raw);
+     return this._levScrubbed;
+    }
+    return raw;
+   }});
+  }
+  var xr=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,"response");
+  if(xr&&xr.get){
+   Object.defineProperty(XMLHttpRequest.prototype,"response",{configurable:true,get:function(){
+    var raw=xr.get.call(this);
+    if(this.readyState===4&&this._levUrl&&YT_API.test(this._levUrl)){
+     if(typeof raw==="string"){
+      if(this._levScrubbed===null)this._levScrubbed=scrubText(raw);
+      return this._levScrubbed;
+     }
+     if(raw&&typeof raw==="object"){try{scrub(raw,0);}catch(e){}}
+    }
+    return raw;
+   }});
+  }
+ }catch(e){}
+ // 6. Prevent blank-iframe bypass (YouTube grabs fresh fetch/JSON.parse from appended iframes)
+ try{
+  var AC=Node.prototype.appendChild;
+  Node.prototype.appendChild=function(node){
+   var out=AC.apply(this,arguments);
+   try{
+    if(node&&node.tagName==="IFRAME"&&node.contentWindow){
+     node.contentWindow.fetch=patchedFetch;
+     node.contentWindow.JSON.parse=patchedParse;
+    }
+   }catch(e){}
+   return out;
+  };
+ }catch(e){}
+ // 7. Neutralize anti-adblock abnormality detector callback
+ try{
+  var PT=Promise.prototype.then;
+  Promise.prototype.then=function(onFulfilled,onRejected){
+   if(typeof onFulfilled==="function"){
+    try{if(Function.prototype.toString.call(onFulfilled).indexOf("onAbnormalityDetected")>=0)onFulfilled=function(){};}catch(e){}
+   }
+   return PT.call(this,onFulfilled,onRejected);
+  };
+ }catch(e){}
 }
 if(sp){
  try{var AD=/\/(ads|ad-logic|gabo-receiver-service|slots)\b/i,F=window.fetch;window.fetch=function(u){try{var s=typeof u==="string"?u:(u&&u.url)||"";if(AD.test(s))return Promise.resolve(new Response("{}",{status:200,headers:{"content-type":"application/json"}}));}catch(e){}return F.apply(this,arguments);};}catch(e){}
 }
 var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"]{display:none!important}';
-if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block{display:none!important}';
+if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-action-interstitial,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-sparkles-text-search-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,ytd-action-companion-ad-renderer,ytd-statement-banner-renderer,#masthead-ad,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block,ytd-enforcement-message-view-model,ytd-reel-video-renderer:has(ytd-ad-slot-renderer){display:none!important}';
 if(sp)css+=' [data-testid="ad-slot-container"],[data-testid="hpto-container"],.ad-container,[aria-label="Advertisement"]{display:none!important}';
-// The style sheet is in place before the page is first painted, so the layout is not recomputed later.
 var sheet=null;try{sheet=new CSSStyleSheet();sheet.replaceSync(css);}catch(e){sheet=null;}
 var mount=function(){try{if(sheet){var l=document.adoptedStyleSheets;if(l.indexOf(sheet)<0)document.adoptedStyleSheets=[].concat(Array.from(l),sheet);return;}}catch(e){}
 try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
- var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
-  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
-  var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
+ var inAd=false,savedMuted=false,savedRate=1;
+ var skip=function(){try{
+  mount();
+  var dlg=document.querySelector("tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)");
+  if(dlg){dlg.remove();var bd=document.querySelector("tp-yt-iron-overlay-backdrop");if(bd)bd.remove();var v0=document.querySelector("video");if(v0&&v0.paused)v0.play().catch(function(){});}
+  var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
+  var adNow=!!(p&&(p.classList.contains("ad-showing")||p.classList.contains("ad-interrupting")));
+  if(adNow){
+   if(!inAd&&v){inAd=true;savedMuted=v.muted;savedRate=v.playbackRate||1;}
+   var b=document.querySelector(".ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-skip-button-container button");
+   if(b)b.click();
+   if(v){
+    try{v.muted=true;v.playbackRate=16;}catch(e){}
+    if(isFinite(v.duration)&&v.duration>0){
+     try{v.currentTime=Math.max(0,v.duration-0.05);}catch(e){}
+     try{if(p&&typeof p.seekTo==="function")p.seekTo(v.duration,true);}catch(e){}
+    }
+   }
+  }else if(inAd){
+   inAd=false;
+   if(v){try{v.muted=savedMuted;v.playbackRate=savedRate;}catch(e){}}
+  }
+  var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");
+  if(o)o.click();
+ }catch(e){}};
+ document.addEventListener("DOMContentLoaded",function(){
+  try{new MutationObserver(skip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class"]});}catch(e){}
+ });
  setInterval(skip,250);
 }else{setInterval(mount,1500);}
 }catch(e){}})()"#;
@@ -1395,6 +1601,26 @@ s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:
 }catch(e){}})()"#;
 
 const DARK_WEB_OFF_JS: &str = r#"(()=>{try{const s=document.getElementById('levser-smart-dark');if(s)s.remove();}catch(e){}})()"#;
+
+/// Fast-pass trusted static asset CDNs (Gmail icons, Google avatars, fonts) so synchronous COM filtering never stalls them.
+fn is_trusted_static_cdn(uri: &str) -> bool {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .unwrap_or(uri);
+    let host = rest.split('/').next().unwrap_or("");
+    matches!(
+        host,
+        "ssl.gstatic.com"
+            | "fonts.gstatic.com"
+            | "fonts.googleapis.com"
+            | "lh3.googleusercontent.com"
+            | "lh4.googleusercontent.com"
+            | "lh5.googleusercontent.com"
+            | "lh6.googleusercontent.com"
+            | "avatars.githubusercontent.com"
+    ) || rest.starts_with("www.gstatic.com/images/")
+}
 
 /// Map WebView2 resource context to Brave `adblock-rust` request resource type.
 fn adblock_resource_type(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {

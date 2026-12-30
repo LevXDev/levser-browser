@@ -448,7 +448,7 @@ pub fn icon_file(dir: &Path, host: &str) -> PathBuf {
 
 #[cfg(test)]
 pub fn is_blocked(url: &str) -> bool {
-    crate::adblock::should_block(url, "https://example.com/", "script")
+    crate::adblock::should_block(url, "https://example.com/", "script", "get")
 }
 
 /// One row in the bookmark list. The number is the bookmark's index; for a folder, that of its first bookmark.

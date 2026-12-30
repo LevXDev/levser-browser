@@ -1,6 +1,6 @@
 [package]
 name = "levser"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Levser Browser — ultra-fast, low-RAM Windows browser written in Rust with Brave adblock-rust and Chrome extension support"
 repository = "https://github.com/LevXDev/levser-browser"
@@ -10,6 +10,7 @@ members = ["setup"]
 
 [dependencies]
 adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 webview2-com = "0.39"

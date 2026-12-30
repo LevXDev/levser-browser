@@ -48,3 +48,35 @@ fn unduh_dan_cocokkan_sidik() {
     assert!(check(&format!("{base}2"), &base).is_none());
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn manual_check_statuses() {
+    let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", srv.local_addr().unwrap());
+    let good: String = sha256(b"SETUP").iter().map(|b| format!("{b:02X}")).collect();
+    let newer_json = format!(
+        r#"{{"tag_name":"v9.9.9","assets":[{{"name":"LevserBrowserSetup.exe","browser_download_url":"{base}setup","digest":"sha256:{good}"}}]}}"#
+    );
+    let current_json = format!(
+        r#"{{"tag_name":"v{}","assets":[{{"name":"LevserBrowserSetup.exe","browser_download_url":"{base}setup","digest":"sha256:{good}"}}]}}"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    std::thread::spawn(move || {
+        for c in srv.incoming().take(3) {
+            let mut c = c.unwrap();
+            let mut b = [0u8; 2048];
+            let n = c.read(&mut b).unwrap();
+            let req = String::from_utf8_lossy(&b[..n]).into_owned();
+            let path = req.split(' ').nth(1).unwrap_or("/");
+            let (status, body) = match path {
+                "/newer" => ("200 OK", newer_json.as_str()),
+                "/same" => ("200 OK", current_json.as_str()),
+                _ => ("500 Error", "error"),
+            };
+            write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    assert!(matches!(check_manual(&format!("{base}newer"), &base), Msg::News(n) if n.version == "9.9.9"));
+    assert!(matches!(check_manual(&format!("{base}same"), &base), Msg::UpToDate(v) if v == env!("CARGO_PKG_VERSION")));
+    assert!(matches!(check_manual(&format!("{base}fail"), &base), Msg::CheckFailed(_)));
+}

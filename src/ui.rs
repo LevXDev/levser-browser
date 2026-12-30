@@ -591,6 +591,15 @@ impl App {
             c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
         }
 
+        // Tear-off visual banner while pulling a tab out of the tab bar to detach into a new window
+        if self.tear_tab.is_some() {
+            let msg = tr("Lepas untuk membuka di jendela baru");
+            let tw = (c.text_width(msg, &self.fonts.semi) + s(48)).min(w - s(40));
+            let br = rect((w - tw) / 2, self.tool_y() + s(3), tw, s(28));
+            c.round2(&br, s(14), ga, gb);
+            c.text(msg, &br, &self.fonts.semi, 0xffffff, CENTER);
+        }
+
         // window buttons
         let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
         for (i, (g, hit)) in [("\u{E8BB}", Hit::Close), (if zoomed || self.full() { "\u{E923}" } else { "\u{E922}" }, Hit::Max), ("\u{E921}", Hit::Min)].into_iter().enumerate() {
@@ -1375,6 +1384,10 @@ impl App {
                 y += rh;
             }
             4 => {
+                if crate::store::package().is_none() {
+                    self.paint_update_row(&c, row(y));
+                    y += rh;
+                }
                 self.pick_row(&c, row(y), "Bahasa", "Bahasa halaman web ikut berubah setelah Levser dibuka ulang", &lang::LANGS.map(|l| l.0), self.set.lang, LANG);
                 y += rh;
                 self.pick_row(&c, row(y), "Mesin pencari", "Dipakai saat ketikan bukan alamat", &ENGINES.map(|e| e.0), self.set.engine, ENGINE);
@@ -1459,6 +1472,8 @@ impl App {
                 c.text(&ab, &rect(x + s(16), y + s(222), w - s(32), s(24)), &self.fonts.ui, ac, CENTER);
                 y = card.bottom + gap;
                 if crate::store::package().is_none() {
+                    self.paint_update_row(&c, row(y));
+                    y += rh;
                     self.toggle_row(&c, row(y), "Beri tahu versi baru", "Levser menanyakan rilis terbaru ke GitHub", 4);
                     y += rh;
                 }
@@ -1769,6 +1784,36 @@ impl App {
         self.row_card(c, r, title, sub, right - self.s(50), self.glow(hit));
         self.toggle(c, right, (r.top + r.bottom) / 2, i);
         self.hits.push((r, hit));
+    }
+
+    pub(super) fn paint_update_row(&mut self, c: &Canvas, r: RECT) {
+        let right = r.right - self.s(18);
+        let cy = (r.top + r.bottom) / 2;
+        if let Some(news) = self.news.clone() {
+            let label = if self.fetching {
+                tr("Mengunduh…").to_string()
+            } else {
+                trf("Pasang v{}", &[&news.version])
+            };
+            let sub = tr("Levser dibuka ulang setelah diperbarui, tab kamu tetap ada");
+            let bw = c.text_width(&label, &self.fonts.semi) + self.s(56);
+            self.row_card(c, r, "Pembaruan Levser", sub, right - bw, 0.0);
+            self.pill(c, rect(right - bw, cy - self.s(18), bw, self.s(36)), "\u{E896}", &label, Hit::Upgrade, !self.fetching);
+        } else {
+            let (sub, btn_lbl, primary) = match &self.upd_state {
+                UpdateState::Checking => (tr("Memeriksa pembaruan…").to_string(), tr("Memeriksa pembaruan…").to_string(), false),
+                UpdateState::UpToDate(v) => (trf("Levser sudah versi terbaru (v{})", &[v]), tr("Periksa pembaruan").to_string(), false),
+                UpdateState::Error(e) => (format!("{} · {e}", tr("Gagal memeriksa pembaruan")), tr("Periksa pembaruan").to_string(), false),
+                UpdateState::Idle => (
+                    format!("v{} · {}", env!("CARGO_PKG_VERSION"), tr("Periksa dan pasang rilis terbaru langsung dari GitHub")),
+                    tr("Periksa pembaruan").to_string(),
+                    true,
+                ),
+            };
+            let bw = c.text_width(&btn_lbl, &self.fonts.semi) + self.s(54);
+            self.row_card(c, r, "Pembaruan Levser", &sub, right - bw, 0.0);
+            self.pill(c, rect(right - bw, cy - self.s(18), bw, self.s(36)), "\u{E72C}", &btn_lbl, Hit::CheckUpdate, primary);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2099,6 +2144,7 @@ impl App {
                 Modal::TabMenu(id, muted) => {
                     let mut v = vec![
                         item("\u{E8C8}", "Duplikat tab", "", Some(Ev::Duplicate(id))),
+                        item("\u{E8A7}", "Pindahkan ke jendela baru", "", Some(Ev::DetachTab(id, None))),
                         item(if muted { "\u{E767}" } else { "\u{E74F}" }, if muted { "Bunyikan tab" } else { "Bisukan tab" }, "", Some(Ev::Mute(id))),
                     ];
                     if self.index(id).is_some_and(|i| self.tabs[i].burn.is_some()) {
@@ -2597,6 +2643,20 @@ impl App {
             self.set.adblock,
             PaletteAction::ToggleAdblock,
         ));
+        out.push(cmd_item(
+            tr("Pindahkan ke jendela baru"),
+            "Detach current tab into an independent browser window",
+            "",
+            false,
+            PaletteAction::DetachTab,
+        ));
+        out.push(cmd_item(
+            tr("Periksa pembaruan"),
+            &format!("Current v{} · Check GitHub Releases & install in-app", env!("CARGO_PKG_VERSION")),
+            "",
+            false,
+            PaletteAction::CheckUpdate,
+        ));
         out.push(cmd_item(tr("Tab baru"), "Open a fresh start page tab", "Ctrl+T", false, PaletteAction::Cmd(Cmd::NewTab)));
         out.push(cmd_item(tr("Tab Bara"), "Auto-closing ephemeral private tab", "Ctrl+Shift+E", false, PaletteAction::Cmd(Cmd::Burn)));
         out.push(cmd_item(tr("Jendela privat"), "Launch clean incognito browser window", "Ctrl+Shift+N", false, PaletteAction::Cmd(Cmd::Private)));
@@ -2916,6 +2976,15 @@ impl App {
                     PaletteAction::ToggleSideSlim => self.set_option(TOGGLE, 9),
                     PaletteAction::Douse => self.handle(Ev::Douse),
                     PaletteAction::SavePage => self.command(Cmd::SavePage),
+                    PaletteAction::DetachTab => {
+                        let id = self.tabs[self.active].id;
+                        self.detach_tab(id, None);
+                    }
+                    PaletteAction::CheckUpdate => {
+                        self.section = 8;
+                        self.open_page(Page::Settings);
+                        self.check_update_now();
+                    }
                 }
             }
             return;

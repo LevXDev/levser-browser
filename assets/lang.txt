@@ -557,3 +557,12 @@ Halaman disimpan ke {}|Page saved to {}|Página guardada en {}|网页已保存�
 Halaman gagal disimpan.|Could not save the page.|No se pudo guardar la página.|无法保存网页。|تعذّر حفظ الصفحة.|Không thể lưu trang.
 Terjemahan gagal.|Translation failed.|Error al traducir.|翻译失败。|فشلت الترجمة.|Dịch thất bại.
 Cari di web|Search web|Buscar en la web|网页搜索|البحث في الويب|Tìm trên web
+Pindahkan ke jendela baru|Move tab to new window|Mover pestaña a nueva ventana|将标签页移至新窗口|نقل علامة التبويب إلى نافذة جديدة|Di chuyển tab sang cửa sổ mới
+Lepas untuk membuka di jendela baru|Release to open in new window|Suelta para abrir en nueva ventana|松开以在新窗口中打开|أفلت لفتحها في نافذة جديدة|Thả để mở trong cửa sổ mới
+Periksa pembaruan|Check for updates|Buscar actualizaciones|检查更新|التحقق من التحديثات|Kiểm tra cập nhật
+Memeriksa pembaruan…|Checking for updates…|Buscando actualizaciones…|正在检查更新…|جارٍ التحقق من التحديثات…|Đang kiểm tra cập nhật…
+Levser sudah versi terbaru (v{})|Levser is up to date (v{})|Levser está actualizado (v{})|Levser 已是最新版本 (v{})|Levser محدث إلى آخر إصدار (v{})|Levser đã là phiên bản mới nhất (v{})
+Gagal memeriksa pembaruan|Could not check for updates|No se pudo buscar actualizaciones|无法检查更新|تعذّر التحقق من التحديثات|Không thể kiểm tra cập nhật
+Pembaruan Levser|Levser Updates|Actualizaciones de Levser|Levser 更新|تحديثات Levser|Cập nhật Levser
+Periksa dan pasang rilis terbaru langsung dari GitHub|Check and install the latest release directly from GitHub|Comprueba e instala la última versión desde GitHub|直接从 GitHub 检查并安装最新版本|تحقق من أحدث إصدار وثبته مباشرة من GitHub|Kiểm tra và cài đặt bản phát hành mới nhất từ GitHub
+Pasang v{}|Update to v{}|Instalar v{}|更新至 v{}|تحديث إلى v{}|Cập nhật v{}

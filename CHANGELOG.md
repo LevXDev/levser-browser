@@ -2,6 +2,18 @@
 
 All notable changes to **Levser Browser** are documented in this file.
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- **Tab Tear-Off to New Window (Multi-Monitor Ready)** — Drag any tab down out of the horizontal or vertical tab strip to detach it into a new independent Levser window positioned right where you drop it (including across dual/multi-monitor setups). Shares your profile, logins, cookies, and extensions seamlessly without clobbering the main window's session; dragging a single-tab window smoothly hands off to native Windows window movement. Also available via tab right-click (**Move tab to new window**) and `Ctrl+K` Command Palette.
+- **In-Settings 1-Click Self-Updater (`Settings -> General` & `Settings -> About` & `Ctrl+K`)** — Added a dedicated **Levser Updates** section showing live status (`Check for updates`, `Checking…`, `Levser is up to date (v1.2.0)`, or `Install vX.Y.Z`) that fetches releases directly from GitHub, verifies the `SHA-256` digest, and silently updates & relaunches Levser in-place via `LevserBrowserSetup.exe --update`.
+
+### Changed & Improved
+- **Brave `adblock-rust` Upgraded to `154,184` Official Filter Rules (`100/100` on `adblock-tester.com`)** — Replaced the legacy `3,749`-rule list with the complete official **EasyList + EasyPrivacy + uBlock Origin (Filters, Quick Fixes, Privacy, Unbreak) + Peter Lowe** bundle compressed to `1.36 MB` (`assets/filters.gz`), achieving a verified **100/100 (11 services, 22 checks)** score out of the box with zero extensions installed.
+- **Subdocument (`<iframe>`) & `<object>`/`<embed>` Ad Blocking** — Network interception now inspects `Sec-Fetch-Dest` and HTTP methods (`GET`/`POST`) to block ad iframes, Flash/object ads, and `$method=` tracker rules while preserving all main-frame navigations.
+- **Deep YouTube Ad & Anti-Adblock Engine** — Upgraded YouTube pre-execution JSON scrubbing across `ytInitialPlayerResponse`, `ytInitialData`, `JSON.parse`, `window.fetch` (`/youtubei/v1/player`, `get_watch`, `next`, `browse`, `search`, `reel`), `XMLHttpRequest`, blank-iframe bypass protection, `onAbnormalityDetected` neutralization, Shorts ad stripping, and a `MutationObserver` fallback skipper that cleanly restores the user's real mute & playback-speed state.
+- **Faster Gmail Icons & Tighter RAM Ceiling** — Fast-passed trusted static icon/avatar/font CDNs (`ssl.gstatic.com`, `fonts.gstatic.com`, `lh3-lh6.googleusercontent.com`, `avatars.githubusercontent.com`), tightened WebView2 process/V8/MSE memory flags (`--renderer-process-limit=4 --js-flags=--max-old-space-size=256 --mse-video-buffer-size-limit-mb=32`), and added automatic idle working-set trimming when over the RAM ceiling.
+
 ## [1.1.0] - 2026-12-26
 
 ### Added
