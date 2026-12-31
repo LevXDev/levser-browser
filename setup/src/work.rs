@@ -244,7 +244,8 @@ pub fn update(exe: &Path, step: impl Fn(f32)) -> Result<PathBuf, String> {
         return Err(exe.display().to_string());
     }
     step(0.15);
-    if !free(exe, Duration::from_secs(20)) {
+    // Levser may still be saving, and its web engine needs a moment to stop.
+    if !free(exe, Duration::from_secs(45)) {
         return Err(BUSY.into());
     }
     step(0.45);

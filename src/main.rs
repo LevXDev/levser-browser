@@ -17,7 +17,7 @@ mod store;
 mod translate;
 mod update;
 
-use app::{dispatch, drain, key_to_cmd, App, Ev, APP, MAIN, SETTING_TEXT, WM_DRAIN};
+use app::{dispatch, drain, key_to_cmd, wins, App, Ev, SETTING_TEXT, WM_DRAIN};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ const POPUP: PCWSTR = w!("LevserSaran");
 const MENU: PCWSTR = w!("LevserMenu");
 pub const EXTWIN: PCWSTR = w!("LevserEkstensi");
 const COPY_ID: usize = 0x4c455653;
+/// The address box inside a main window.
+const EDIT_ID: i32 = 1;
 
 fn main() {
     let mut private = false;
@@ -161,6 +163,39 @@ pub fn menu_mode(dark: bool) {
     }
 }
 
+thread_local! {
+    /// Marks the window that answers when Levser is started again.
+    static TAG: std::cell::RefCell<Option<HSTRING>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Create a main window with its address box, menus, and state. It is still hidden and has no tabs.
+pub unsafe fn new_window(dir: PathBuf, private: bool, detached: bool, place: Option<RECT>) -> windows::core::Result<HWND> {
+    let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+    let dpi = GetDpiForSystem() as i32;
+    let (x, y, w, h) = place.map_or((CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96), |r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0), CLASS, w!("Levser Browser"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, None, None, Some(inst), None,
+    )?;
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        0, 0, 10, 10, Some(hwnd), Some(HMENU(EDIT_ID as _)), Some(inst), None,
+    )?;
+    let popup = CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, POPUP, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
+    )?;
+    let menu = CreateWindowExW(
+        WS_EX_TOOLWINDOW, MENU, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
+    )?;
+    let round = DWMWCP_ROUND;
+    for w in [popup, menu] {
+        let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
+    }
+    wins::add(App::new(hwnd, edit, popup, menu, dir, private, detached, GetDpiForWindow(hwnd)));
+    // Apply WM_NCCALCSIZE: the default title bar disappears and the tab bar moves to the top.
+    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    Ok(hwnd)
+}
+
 unsafe fn run(
     dir: PathBuf,
     private: bool,
@@ -187,32 +222,13 @@ unsafe fn run(
     RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
 
     let dpi = GetDpiForSystem() as i32;
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0), CLASS, w!("Levser Browser"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
-    )?;
-    MAIN.set(hwnd);
+    let hwnd = new_window(dir, private, detached, None)?;
     if !private && !detached {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
+        TAG.set(Some(tag.clone()));
     }
-    let edit = CreateWindowExW(
-        WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        0, 0, 10, 10, Some(hwnd), Some(HMENU(1 as _)), Some(inst), None,
-    )?;
-    let popup = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, POPUP, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
-    )?;
-    let menu = CreateWindowExW(
-        WS_EX_TOOLWINDOW, MENU, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
-    )?;
-    let round = DWMWCP_ROUND;
-    for w in [popup, menu] {
-        let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-    }
-    let app = App::new(hwnd, edit, popup, menu, dir, private, detached, GetDpiForWindow(hwnd));
-    APP.set(Some(app));
     // A tab has to exist first: ShowWindow triggers WM_SIZE immediately.
-    APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
+    wins::with_app(hwnd, |a| a.start(url));
     let big = if let Some((px, py)) = drop_pos {
         // Position detached window right where the user dropped the tab (works across multi-monitor setups!).
         let mon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
@@ -231,7 +247,7 @@ unsafe fn run(
     } else if detached {
         false
     } else {
-        APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
+        wins::with_app(hwnd, |a| a.saved_place()).flatten().is_some_and(|p| {
             let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
             // The monitor may have been unplugged: the title bar must stay reachable.
             let bar = RECT { bottom: r.top + 40, ..r };
@@ -251,7 +267,7 @@ unsafe fn run(
 
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-        if !pre_translate(&m, hwnd, edit) {
+        if !pre_translate(&m) {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -261,7 +277,12 @@ unsafe fn run(
 }
 
 /// Keyboard shortcuts and special keys of the address box. True when the message has been handled.
-unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
+unsafe fn pre_translate(m: &MSG) -> bool {
+    if !matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP) {
+        return false;
+    }
+    let hwnd = wins::main_of(m.hwnd);
+    let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
     // Ctrl+Backspace deletes one word in every input box. The Win32 EDIT control would insert a box character
     // instead.
     let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
@@ -273,11 +294,11 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
     let key = VIRTUAL_KEY(m.wParam.0 as u16);
     if m.message == WM_KEYDOWN && m.hwnd != edit && is_edit(m.hwnd) {
         if matches!(key, VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) {
-            dispatch(Ev::PopKey(key.0));
+            dispatch(hwnd, Ev::PopKey(key.0));
             return true;
         }
         if key == VK_K && down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) {
-            dispatch(Ev::PopKey(VK_ESCAPE.0));
+            dispatch(hwnd, Ev::PopKey(VK_ESCAPE.0));
             return true;
         }
         if key == VK_A && down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) {
@@ -289,13 +310,13 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
         return false;
     }
     if m.message == WM_LBUTTONDOWN && m.hwnd == edit && GetFocus() != edit {
-        dispatch(Ev::Cmd(app::Cmd::FocusUrl));
+        dispatch(hwnd, Ev::Cmd(app::Cmd::FocusUrl));
         return true;
     }
     // The address box's right-click menu is drawn by Madify itself.
     if m.hwnd == edit && (m.message == WM_RBUTTONDOWN || m.message == WM_RBUTTONUP) {
         if m.message == WM_RBUTTONUP {
-            dispatch(Ev::EditMenu);
+            dispatch(hwnd, Ev::EditMenu);
         }
         return true;
     }
@@ -304,7 +325,7 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
     }
     let vk = m.wParam.0 as u16;
     if let Some(c) = key_to_cmd(vk) {
-        dispatch(Ev::Cmd(c));
+        dispatch(hwnd, Ev::Cmd(c));
         return true;
     }
     if m.hwnd == edit {
@@ -315,7 +336,7 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
             return true;
         }
         if VIRTUAL_KEY(vk) == VK_V && GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0 {
-            dispatch(Ev::PasteGo);
+            dispatch(hwnd, Ev::PasteGo);
             return true;
         }
         let ev = match VIRTUAL_KEY(vk) {
@@ -327,7 +348,7 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
             VK_UP => Ev::UrlArrow(-1),
             _ => return false,
         };
-        dispatch(ev);
+        dispatch(hwnd, ev);
         return true;
     }
     false
@@ -448,7 +469,7 @@ unsafe fn frame_px(hwnd: HWND) -> i32 {
 
 unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
     let (x, y) = client_xy(hwnd, lp);
-    let at = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.strip_at(x, y)))).unwrap_or(0);
+    let at = wins::with_app(hwnd, |a| a.strip_at(x, y)).unwrap_or(0);
     let mut r = RECT::default();
     let _ = GetClientRect(hwnd, &mut r);
     let edge = frame_px(hwnd);
@@ -466,25 +487,19 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_DRAIN => drain(),
-        app::WM_SCENE => dispatch(Ev::SceneReady),
-        app::WM_LOGIN => dispatch(Ev::LoginDone),
-        app::WM_EXT => dispatch(Ev::ExtMsg),
-        app::WM_TRANSLATE => dispatch(Ev::TrMsg),
-        app::WM_MEDIA => dispatch(Ev::MediaMsg),
-        app::WM_SUGGEST => dispatch(Ev::SuggestMsg),
-        app::WM_SYNC => dispatch(Ev::SyncDone),
-        app::WM_UPDATE => dispatch(Ev::Update),
-        WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),
+        app::WM_SCENE => dispatch(hwnd, Ev::SceneReady),
+        app::WM_LOGIN => dispatch(hwnd, Ev::LoginDone),
+        app::WM_EXT => dispatch(hwnd, Ev::ExtMsg),
+        app::WM_TRANSLATE => dispatch(hwnd, Ev::TrMsg),
+        app::WM_MEDIA => dispatch(hwnd, Ev::MediaMsg),
+        app::WM_SUGGEST => dispatch(hwnd, Ev::SuggestMsg),
+        app::WM_SYNC => dispatch(hwnd, Ev::SyncDone),
+        app::WM_UPDATE => dispatch(hwnd, Ev::Update),
+        WM_KEYDOWN => dispatch(hwnd, Ev::Key(wp.0 as u16)),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            APP.with(|a| {
-                if let Ok(mut a) = a.try_borrow_mut() {
-                    if let Some(a) = a.as_mut() {
-                        a.paint(dc);
-                    }
-                }
-            });
+            wins::with_app(hwnd, |a| a.paint(dc));
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
@@ -495,15 +510,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 edit_side(HWND(lp.0 as _));
             }
             match code {
-                EN_CHANGE if !SETTING_TEXT.get() => dispatch(Ev::UrlTyped),
-                EN_KILLFOCUS => dispatch(Ev::UrlBlur),
+                EN_CHANGE if !SETTING_TEXT.get() => dispatch(hwnd, Ev::UrlTyped),
+                EN_KILLFOCUS => dispatch(hwnd, Ev::UrlBlur),
                 _ => {}
             }
         }
-        WM_SIZE => dispatch(Ev::Size(wp.0 as u32 == SIZE_MINIMIZED)),
-        WM_MOVE => dispatch(Ev::Moved),
-        WM_SETFOCUS => dispatch(Ev::Focus),
-        WM_TIMER => dispatch(match wp.0 {
+        WM_SIZE => dispatch(hwnd, Ev::Size(wp.0 as u32 == SIZE_MINIMIZED)),
+        WM_MOVE => dispatch(hwnd, Ev::Moved),
+        WM_SETFOCUS => dispatch(hwnd, Ev::Focus),
+        WM_TIMER => dispatch(hwnd, match wp.0 {
             2 => Ev::Anim,
             3 => Ev::DlTick,
             4 => Ev::Peek,
@@ -512,7 +527,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             7 => Ev::WarmTick,
             _ => Ev::Tick,
         }),
-        WM_SETTINGCHANGE => dispatch(Ev::Theme),
+        WM_SETTINGCHANGE => dispatch(hwnd, Ev::Theme),
         WM_NCCALCSIZE if wp.0 != 0 => {
             // The left, right, and bottom frame stay with Windows; the top is used by the tab bar.
             let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
@@ -532,38 +547,38 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             let _ = TrackMouseEvent(&mut t);
             let (x, y) = client_xy(hwnd, lp);
-            dispatch(Ev::MouseMove(x, y, false));
+            dispatch(hwnd, Ev::MouseMove(x, y, false));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_NCMOUSELEAVE => {
-            dispatch(Ev::MouseLeave);
+            dispatch(hwnd, Ev::MouseLeave);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
             let (x, y) = client_xy(hwnd, lp);
-            dispatch(Ev::MouseDown(x, y, 0));
+            dispatch(hwnd, Ev::MouseDown(x, y, 0));
         }
         WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => {
             let (x, y) = client_xy(hwnd, lp);
-            dispatch(Ev::MouseUp(x, y));
+            dispatch(hwnd, Ev::MouseUp(x, y));
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             SetCapture(hwnd);
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::MouseDown(x, y, 0));
+            dispatch(hwnd, Ev::MouseDown(x, y, 0));
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::MouseUp(x, y));
+            dispatch(hwnd, Ev::MouseUp(x, y));
         }
         WM_MBUTTONDOWN => {
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::MouseDown(x, y, 1));
+            dispatch(hwnd, Ev::MouseDown(x, y, 1));
         }
         WM_RBUTTONUP => {
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::MouseDown(x, y, 2));
+            dispatch(hwnd, Ev::MouseDown(x, y, 2));
         }
         WM_MOUSEMOVE => {
             let mut t = TRACKMOUSEEVENT {
@@ -571,22 +586,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             let _ = TrackMouseEvent(&mut t);
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::MouseMove(x, y, wp.0 & 1 != 0));
+            dispatch(hwnd, Ev::MouseMove(x, y, wp.0 & 1 != 0));
         }
-        WM_MOUSELEAVE => dispatch(Ev::MouseLeave),
-        WM_MOUSEWHEEL => dispatch(Ev::Wheel((wp.0 >> 16) as i16 as i32)),
+        WM_MOUSELEAVE => dispatch(hwnd, Ev::MouseLeave),
+        WM_MOUSEWHEEL => dispatch(hwnd, Ev::Wheel((wp.0 >> 16) as i16 as i32)),
         // Windows tells the parent window when a mouse button is pressed over a web page.
         WM_PARENTNOTIFY if wp.0 & 0xffff == WM_XBUTTONDOWN as usize && (wp.0 >> 16) & 1 != 0 => {
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::WebBack(x, y));
+            dispatch(hwnd, Ev::WebBack(x, y));
         }
         WM_XBUTTONUP => {
-            dispatch(Ev::Cmd(if (wp.0 >> 16) & 1 != 0 { app::Cmd::Back } else { app::Cmd::Forward }));
+            dispatch(hwnd, Ev::Cmd(if (wp.0 >> 16) & 1 != 0 { app::Cmd::Back } else { app::Cmd::Forward }));
             return LRESULT(1);
         }
         WM_DPICHANGED => {
             let r = *(lp.0 as *const RECT);
-            dispatch(Ev::Dpi(wp.0 as u32 & 0xffff));
+            dispatch(hwnd, Ev::Dpi(wp.0 as u32 & 0xffff));
             let _ = SetWindowPos(
                 hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
             );
@@ -599,16 +614,21 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let c = &*(lp.0 as *const COPYDATASTRUCT);
             if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
-                app::post(Ev::Go(String::from_utf8_lossy(b).into_owned()));
+                app::post_to(hwnd, Ev::Go(String::from_utf8_lossy(b).into_owned()));
             }
             return LRESULT(1);
         }
-        WM_ENDSESSION => dispatch(Ev::Save),
-        WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
+        WM_ENDSESSION => dispatch(hwnd, Ev::Save),
+        WM_CLOSE => dispatch(hwnd, Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
-            let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
-            drop(app);
-            PostQuitMessage(0);
+            let tag = TAG.with_borrow(|t| t.clone()).filter(|t| RemovePropW(hwnd, t).is_ok_and(|h| !h.is_invalid()));
+            match (wins::remove(hwnd), tag) {
+                (None, _) => PostQuitMessage(0),
+                (Some(next), Some(t)) => {
+                    let _ = SetPropW(next, &t, Some(HANDLE(1 as _)));
+                }
+                _ => {}
+            }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -620,24 +640,18 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            APP.with(|a| {
-                if let Ok(a) = a.try_borrow() {
-                    if let Some(a) = a.as_ref() {
-                        a.paint_suggest(dc);
-                    }
-                }
-            });
+            wins::with_app(wins::main_of(hwnd), |a| a.paint_suggest(dc));
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            dispatch(Ev::SuggestHover(xy(lp).1));
+            dispatch(wins::main_of(hwnd), Ev::SuggestHover(xy(lp).1));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            dispatch(Ev::SuggestClick(xy(lp).1));
+            dispatch(wins::main_of(hwnd), Ev::SuggestClick(xy(lp).1));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -662,28 +676,22 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            APP.with(|a| {
-                if let Ok(a) = a.try_borrow() {
-                    if let Some(a) = a.as_ref() {
-                        a.paint_pop(dc);
-                    }
-                }
-            });
+            wins::with_app(wins::main_of(hwnd), |a| a.paint_pop(dc));
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_CTLCOLOREDIT => return edit_colors(hwnd, msg, wp, lp),
         WM_MOUSEMOVE => {
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::PopMove(x, y));
+            dispatch(wins::main_of(hwnd), Ev::PopMove(x, y));
         }
         WM_COMMAND if lp.0 != 0 && (wp.0 >> 16) as u32 == EN_CHANGE => {
             edit_side(HWND(lp.0 as _));
-            dispatch(Ev::PopTyped);
+            dispatch(wins::main_of(hwnd), Ev::PopTyped);
         }
         WM_LBUTTONUP => {
             let (x, y) = at_xy(hwnd, lp);
-            dispatch(Ev::PopClick(x, y));
+            dispatch(wins::main_of(hwnd), Ev::PopClick(x, y));
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             // With the mouse captured, a click outside the menu closes it (like a native Windows menu).
@@ -691,13 +699,13 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             if x < 0 || y < 0 || x >= rc.right || y >= rc.bottom {
-                dispatch(Ev::PopKey(VK_ESCAPE.0));
+                dispatch(wins::main_of(hwnd), Ev::PopKey(VK_ESCAPE.0));
             }
         }
-        WM_CAPTURECHANGED => dispatch(Ev::PopKey(VK_ESCAPE.0)),
-        WM_KEYDOWN => dispatch(Ev::PopKey(wp.0 as u16)),
-        WM_ACTIVATE if wp.0 & 0xffff == 0 => dispatch(Ev::PopBlur),
-        WM_CLOSE => dispatch(Ev::PopKey(VK_ESCAPE.0)),
+        WM_CAPTURECHANGED => dispatch(wins::main_of(hwnd), Ev::PopKey(VK_ESCAPE.0)),
+        WM_KEYDOWN => dispatch(wins::main_of(hwnd), Ev::PopKey(wp.0 as u16)),
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => dispatch(wins::main_of(hwnd), Ev::PopBlur),
+        WM_CLOSE => dispatch(wins::main_of(hwnd), Ev::PopKey(VK_ESCAPE.0)),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)

@@ -2,6 +2,22 @@
 
 All notable changes to **Levser Browser** are documented in this file.
 
+## [1.2.2] - 2026-12-31
+
+### Added
+- **Live tab tear-off** — A tab pulled out of the tab bar becomes a real window at once and follows the mouse, across monitors too. The running page moves along without a reload, so videos and half-written forms stay. Dropping a single-tab window on another window's tab bar puts the tab back.
+- **Download progress for updates** — The update card and Settings show the percentage, and the reason when an update fails.
+
+### Changed
+- **Search suggestions appear from the first letter** instead of after typing stops: requests share one kept-open connection, earlier answers are reused, and the list no longer jumps while typing. Received suggestions stay in memory only.
+- Windows opened by tearing off a tab now share one process and one web engine.
+
+### Fixed
+- **"Update failed" after a release's files were replaced** — Levser now reads the release again before each download attempt, retries up to 4 times, and detects downloads that broke off.
+- Private windows or other profiles that keep `Levser.exe` in use no longer make an update fail: Levser asks before closing them.
+- The card announcing a new version was hidden behind the toolbar.
+- The release workflow no longer replaces the files of a release that is already published.
+
 ## [1.2.1] - 2026-12-31
 
 ### Performance & Speed

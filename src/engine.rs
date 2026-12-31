@@ -168,7 +168,7 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool) -> Res<()> {
 
 pub fn create_view(env: &Env, hwnd: HWND, id: u64, private: bool) -> Res<()> {
     let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
-        post(Ev::ViewReady(id, hr.and_then(|_| c.ok_or_else(|| E_POINTER.into()))));
+        crate::app::post_to(hwnd, Ev::ViewReady(id, hr.and_then(|_| c.ok_or_else(|| E_POINTER.into()))));
         Ok(())
     }));
     unsafe {
@@ -546,7 +546,7 @@ impl View {
                         let path: String = read(|p| a.ResultFilePath(p)).into();
                         if let Some(cid) = crate::crx::download_id(&dl_url(&op), &path) {
                             a.SetCancel(true)?;
-                            post(Ev::InstallCrx(cid));
+                            crate::app::post_tab(id, Ev::InstallCrx(cid));
                             return Ok(());
                         }
                         a.SetHandled(true)?;
@@ -732,7 +732,7 @@ impl View {
                         if msg.contains("\"__madify_add\"") {
                             let at = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
                             if let Some(ext) = crate::crx::store_id(&at) {
-                                post(Ev::InstallCrx(ext.into()));
+                                crate::app::post_tab(id, Ev::InstallCrx(ext.into()));
                             }
                         } else if msg.len() < 1_000_000 && msg.contains("\"__madify_tr\"") {
                             post(Ev::TrReq(id, msg));
@@ -742,6 +742,7 @@ impl View {
                     t,
                 )?;
             }
+            let tid = self.tab_id.clone();
             ctl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
                     let Some(a) = a else { return Ok(()) };
@@ -756,7 +757,7 @@ impl View {
                     a.VirtualKey(&mut vk)?;
                     if let Some(cmd) = key_to_cmd(vk as u16) {
                         a.SetHandled(true)?;
-                        post(Ev::Cmd(cmd));
+                        crate::app::post_tab(tid.get(), Ev::Cmd(cmd));
                     }
                     Ok(())
                 })),
@@ -932,6 +933,15 @@ impl View {
     pub fn bounds(&self, r: RECT) {
         let _ = unsafe { self.ctl.SetBounds(r) };
     }
+    /// Move the running page to another window of this process. Nothing is loaded again.
+    pub fn reparent(&self, hwnd: HWND) {
+        unsafe {
+            let mut now = HWND::default();
+            if self.ctl.ParentWindow(&mut now).is_err() || now != hwnd {
+                let _ = self.ctl.SetParentWindow(hwnd);
+            }
+        }
+    }
     pub fn moved(&self) {
         let _ = unsafe { self.ctl.NotifyParentWindowPositionChanged() };
     }
@@ -996,6 +1006,7 @@ impl View {
     /// Match the extensions loaded in the engine with the list (id, folder, on, removed). Extensions that are not
     /// on the list are left alone: they belong to the engine.
     pub fn sync_exts(&self, want: Vec<(String, PathBuf, bool, bool)>) {
+        let to = crate::app::MAIN.get();
         let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()) else {
             return;
         };
@@ -1012,13 +1023,13 @@ impl View {
                     (Some(e), true) => {
                         let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
                             if hr.is_ok() {
-                                post(Ev::Ext(ExtEv::Gone(id)));
+                                crate::app::post_to(to, Ev::Ext(ExtEv::Gone(id)));
                             }
                             Ok(())
                         }));
                         let _ = unsafe { e.Remove(&done) };
                     }
-                    (None, true) => post(Ev::Ext(ExtEv::Gone(id))),
+                    (None, true) => crate::app::post_to(to, Ev::Ext(ExtEv::Gone(id))),
                     (Some(e), false) => {
                         if flag(|p| unsafe { e.IsEnabled(p) }) != on {
                             let _ = unsafe { e.Enable(on, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
@@ -1033,11 +1044,11 @@ impl View {
                                 }
                                 on
                             });
-                            post(Ev::Ext(ExtEv::Added(id, r)));
+                            crate::app::post_to(to, Ev::Ext(ExtEv::Added(id, r)));
                             Ok(())
                         }));
                         if let Err(e) = unsafe { q.AddBrowserExtension(&HSTRING::from(dir.as_path()), &done) } {
-                            post(Ev::Ext(ExtEv::Added(key, Err(e))));
+                            crate::app::post_to(to, Ev::Ext(ExtEv::Added(key, Err(e))));
                         }
                     }
                 }
@@ -1048,6 +1059,7 @@ impl View {
     }
     /// Reload an extension whose folder content was just replaced. `quiet`: only report failures.
     pub fn reload_ext(&self, id: String, dir: &std::path::Path, on: bool, quiet: bool) {
+        let to = crate::app::MAIN.get();
         let r = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()).and_then(|p| {
             let key = id.clone();
             let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
@@ -1055,14 +1067,14 @@ impl View {
                     let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                 }
                 if !quiet || hr.is_err() {
-                    post(Ev::Ext(ExtEv::Reloaded(key, hr)));
+                    crate::app::post_to(to, Ev::Ext(ExtEv::Reloaded(key, hr)));
                 }
                 Ok(())
             }));
             unsafe { p.AddBrowserExtension(&HSTRING::from(dir), &done) }
         });
         if let Err(e) = r {
-            post(Ev::Ext(ExtEv::Reloaded(id, Err(e))));
+            crate::app::post_to(to, Ev::Ext(ExtEv::Reloaded(id, Err(e))));
         }
     }
     /// Give the isolated worlds of the extensions in `names` a function for running script text. Web pages and
@@ -1187,10 +1199,11 @@ impl View {
     }
     /// Capture current page HTML for `Ctrl+S` Save Web Page.
     pub fn dump_html(&self, title: String) {
+        let to = crate::app::MAIN.get();
         let ask = serde_json::json!({ "expression": "'<!DOCTYPE html>\\n' + document.documentElement.outerHTML", "returnByValue": true });
         devtools(&self.web, "", "Runtime.evaluate", ask, move |r| {
             if let Some(html) = r.and_then(|v| v["result"]["value"].as_str().map(str::to_string)) {
-                post(Ev::PageHtml(title, html));
+                crate::app::post_to(to, Ev::PageHtml(title, html));
             }
         });
     }

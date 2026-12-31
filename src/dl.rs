@@ -211,6 +211,44 @@ impl App {
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "unduhan.json", v);
         }
+        wins::share(wins::DOWNLOADS);
+    }
+
+    /// Finished downloads, for the lists of the other windows.
+    pub(super) fn dls_done(&self) -> Vec<(PathBuf, String, i64)> {
+        self.dls.iter().filter(|d| d.keep && d.state == State::Done).map(|d| (d.path.clone(), d.host.clone(), d.got)).collect()
+    }
+
+    /// Take over the finished downloads of another window. What is still running here stays.
+    pub(super) fn use_dls(&mut self, done: Vec<(PathBuf, String, i64)>) {
+        let old = |d: &Dl| d.keep && d.state == State::Done && d.op.is_none() && d.job.is_none();
+        self.dls.retain(|d| !old(d) || done.iter().any(|n| n.0 == d.path));
+        let mut at = 0;
+        for (path, host, size) in done {
+            match self.dls.iter().position(|d| d.path == path) {
+                Some(i) => at = i + 1,
+                None => {
+                    self.dls.insert(at, Dl {
+                        tab: 0, op: None, job: None, keep: true, path, host, got: size, total: size, state: State::Done, why: "",
+                        marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
+                    });
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    /// Hand over the downloads the web engine still works on: those of `tab`, or all of them.
+    pub(super) fn take_dls(&mut self, tab: Option<u64>) -> Vec<Dl> {
+        let live = |d: &Dl| if let Some(t) = tab { d.op.is_some() && d.tab == t } else { d.op.is_some() || d.job.is_some() };
+        let (go, stay) = std::mem::take(&mut self.dls).into_iter().partition(live);
+        self.dls = stay;
+        go
+    }
+
+    /// The window closed while others stay open: nobody would see these downloads anymore.
+    pub(super) fn stop_jobs(&self) {
+        self.dls.iter().filter_map(|d| d.job.as_ref()).for_each(|j| j.cancel());
     }
 
     pub(super) fn dl_new(&mut self, tab: u64, op: ICoreWebView2DownloadOperation) {

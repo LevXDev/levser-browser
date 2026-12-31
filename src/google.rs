@@ -117,6 +117,38 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
 }
 
 pub fn http_timeout(method: &str, url: &str, headers: &str, body: &[u8], max: usize, timeout_ms: i32) -> Result<Vec<u8>, String> {
+    let s = open_session(timeout_ms);
+    request(s.0, method, url, headers, body, max, &mut |_, _| ())
+}
+
+/// Download with a report of the bytes received and the total size (0 when unknown).
+pub fn download(url: &str, max: usize, mut step: impl FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    let s = open_session(15_000);
+    request(s.0, "GET", url, "", &[], max, &mut step)
+}
+
+/// For many small requests to the same server, such as search suggestions: the connection stays open between them, so
+/// only the first one pays for DNS, TCP, and TLS.
+pub fn http_kept(url: &str, headers: &str, max: usize) -> Result<Vec<u8>, String> {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); // stays open until the process ends
+    let s = *KEPT.get_or_init(|| {
+        let s = std::mem::ManuallyDrop::new(open_session(2500));
+        let on = WINHTTP_PROTOCOL_FLAG_HTTP2.to_ne_bytes(); // several requests share one connection
+        let _ = unsafe { WinHttpSetOption(Some(s.0), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&on)) };
+        s.0 as usize
+    });
+    request(s as *mut c_void, "GET", url, headers, &[], max, &mut |_, _| ())
+}
+
+fn open_session(timeout_ms: i32) -> H {
+    unsafe {
+        let s = H(WinHttpOpen(w!("Levser"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        let _ = WinHttpSetTimeouts(s.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        s
+    }
+}
+
+fn request(session: *mut c_void, method: &str, url: &str, headers: &str, body: &[u8], max: usize, step: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
     let (scheme, rest) = url.split_once("://").ok_or("alamat")?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let tls = scheme == "https";
@@ -126,9 +158,7 @@ pub fn http_timeout(method: &str, url: &str, headers: &str, body: &[u8], max: us
     };
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
-        let s = H(WinHttpOpen(w!("Levser"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
-        let _ = WinHttpSetTimeouts(s.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
-        let c = H(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
+        let c = H(WinHttpConnect(session, &HSTRING::from(host), port, 0));
         let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let r = H(WinHttpOpenRequest(
             c.0, &HSTRING::from(method), &HSTRING::from(if path.is_empty() { "/" } else { path }),
@@ -147,8 +177,13 @@ pub fn http_timeout(method: &str, url: &str, headers: &str, body: &[u8], max: us
             Some(&mut code as *mut _ as *mut _), &mut n, std::ptr::null_mut(),
         )
         .map_err(e)?;
+        let (mut size, mut n) = (0u32, 4u32);
+        let _ = WinHttpQueryHeaders(
+            r.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(),
+            Some(&mut size as *mut _ as *mut _), &mut n, std::ptr::null_mut(),
+        );
         let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; 16384];
         loop {
             let mut got = 0;
             WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(e)?;
@@ -159,9 +194,16 @@ pub fn http_timeout(method: &str, url: &str, headers: &str, body: &[u8], max: us
             if out.len() > max {
                 return Err("jawaban terlalu besar".into());
             }
+            if code == 200 {
+                step(out.len() as u64, size as u64);
+            }
         }
         if code != 200 {
             return Err(format!("HTTP {code}"));
+        }
+        // A connection that broke off early must not pass for a complete file.
+        if size > 0 && out.len() < size as usize {
+            return Err(format!("{} / {size}", out.len()));
         }
         Ok(out)
     }

@@ -189,11 +189,12 @@ impl App {
             self.last_sync = None;
         }
         self.save_marker();
+        wins::share(wins::SETTINGS | wins::MARKS | wins::HISTORY);
         true
     }
 
     /// Apply the new settings, mirroring the steps of App::new.
-    fn use_settings(&mut self, mut set: Settings) {
+    pub(super) fn use_settings(&mut self, mut set: Settings) {
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);

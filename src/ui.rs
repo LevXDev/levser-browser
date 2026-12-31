@@ -558,7 +558,31 @@ impl App {
         if self.scroll > self.scroll_max {
             // The page became shorter (a row was deleted, the window grew): paint again at a valid position.
             self.scroll = self.scroll_max;
-            post(Ev::Anim);
+            post_to(self.hwnd, Ev::Anim);
+        }
+    }
+
+    /// Card announcing a new version, at the bottom of the toolbar.
+    fn paint_news(&mut self, c: &Canvas, w: i32, h: i32) {
+        let k = self.col();
+        let dpi = self.dpi;
+        let s = move |v: i32| v * dpi / 96;
+        let (ga, gb) = self.grad();
+        if let Some(v) = self.news.as_ref().map(|n| n.version.clone()) {
+            let r = rect(s(10), h - s(NOTICE) + s(4), w - s(20), s(NOTICE - 12));
+            c.round2(&r, s(16), ga, gb);
+            c.round(&inset(&r, s(1)), s(15), op(lerp(k.field, ga & 0xffffff, 0.10)));
+            c.logo(r.left + s(16), r.top + s(11), s(32));
+            let close = rect(r.right - s(42), r.top + s(11), s(32), s(32));
+            self.button(c, close, "\u{E8BB}", Hit::NoNews, true, Some(k.dim));
+            let label = if self.fetching { self.fetch_label() } else { tr("Perbarui").into() };
+            let bw = c.text_width(&label, &self.fonts.semi) + s(62);
+            let b = rect(close.left - s(8) - bw, r.top + s(9), bw, s(36));
+            self.pill(c, b, "\u{E896}", &label, Hit::Upgrade, !self.fetching);
+            let l = r.left + s(62);
+            c.text(&trf("Levser {} sudah tersedia", &[&v]), &RECT { left: l, top: r.top + s(8), right: b.left - s(10), bottom: r.top + s(29) }, &self.fonts.bold, k.text, LEFT);
+            let sub = tr("Levser dibuka ulang setelah diperbarui, tab kamu tetap ada");
+            c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
         }
     }
 
@@ -572,33 +596,6 @@ impl App {
         let ac = self.ac();
         let base = if self.private { lerp(k.bar, 0x4a2a86, 0.45) } else { k.bar };
         c.fill(&rect(0, 0, w, h), base);
-
-        // card announcing a new version
-        if let Some(v) = self.news.as_ref().map(|n| n.version.clone()) {
-            let r = rect(s(10), h - s(NOTICE) + s(4), w - s(20), s(NOTICE - 12));
-            c.round2(&r, s(16), ga, gb);
-            c.round(&inset(&r, s(1)), s(15), op(lerp(k.field, ga & 0xffffff, 0.10)));
-            c.logo(r.left + s(16), r.top + s(11), s(32));
-            let close = rect(r.right - s(42), r.top + s(11), s(32), s(32));
-            self.button(&c, close, "\u{E8BB}", Hit::NoNews, true, Some(k.dim));
-            let label = if self.fetching { "Mengunduh…" } else { "Perbarui" };
-            let bw = c.text_width(tr(label), &self.fonts.semi) + s(62);
-            let b = rect(close.left - s(8) - bw, r.top + s(9), bw, s(36));
-            self.pill(&c, b, "\u{E896}", label, Hit::Upgrade, !self.fetching);
-            let l = r.left + s(62);
-            c.text(&trf("Levser {} sudah tersedia", &[&v]), &RECT { left: l, top: r.top + s(8), right: b.left - s(10), bottom: r.top + s(29) }, &self.fonts.bold, k.text, LEFT);
-            let sub = tr("Levser dibuka ulang setelah diperbarui, tab kamu tetap ada");
-            c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
-        }
-
-        // Tear-off visual banner while pulling a tab out of the tab bar to detach into a new window
-        if self.tear_tab.is_some() {
-            let msg = tr("Lepas untuk membuka di jendela baru");
-            let tw = (c.text_width(msg, &self.fonts.semi) + s(48)).min(w - s(40));
-            let br = rect((w - tw) / 2, self.tool_y() + s(3), tw, s(28));
-            c.round2(&br, s(14), ga, gb);
-            c.text(msg, &br, &self.fonts.semi, 0xffffff, CENTER);
-        }
 
         // window buttons
         let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
@@ -661,6 +658,7 @@ impl App {
         if !self.set.side_tabs {
             c.fill(&rect(0, y - s(4), full_w, h - (y - s(4))), tb_bg);
         }
+        self.paint_news(&c, full_w, h); // on top of the toolbar's surface
 
         let t = &self.tabs[self.active];
         let (page, loading, burn) = (t.page, t.loading, t.burn.is_some());
@@ -739,7 +737,7 @@ impl App {
             }
         }
         if offer != self.offer_w {
-            post(Ev::Anim); // the address box adjusts its width as well
+            post_to(self.hwnd, Ev::Anim); // the address box adjusts its width as well
         }
 
         let pw = self.dl_pill_w(w);
@@ -1791,13 +1789,16 @@ impl App {
         let cy = (r.top + r.bottom) / 2;
         if let Some(news) = self.news.clone() {
             let label = if self.fetching {
-                tr("Mengunduh…").to_string()
+                self.fetch_label()
             } else {
                 trf("Pasang v{}", &[&news.version])
             };
-            let sub = tr("Levser dibuka ulang setelah diperbarui, tab kamu tetap ada");
+            let sub = match &self.upd_state {
+                UpdateState::Error(e) => format!("{} · {e}", tr("Pembaruan gagal. Coba lagi nanti.")),
+                _ => tr("Levser dibuka ulang setelah diperbarui, tab kamu tetap ada").into(),
+            };
             let bw = c.text_width(&label, &self.fonts.semi) + self.s(56);
-            self.row_card(c, r, "Pembaruan Levser", sub, right - bw, 0.0);
+            self.row_card(c, r, "Pembaruan Levser", &sub, right - bw, 0.0);
             self.pill(c, rect(right - bw, cy - self.s(18), bw, self.s(36)), "\u{E896}", &label, Hit::Upgrade, !self.fetching);
         } else {
             let (sub, btn_lbl, primary) = match &self.upd_state {
@@ -2144,7 +2145,7 @@ impl App {
                 Modal::TabMenu(id, muted) => {
                     let mut v = vec![
                         item("\u{E8C8}", "Duplikat tab", "", Some(Ev::Duplicate(id))),
-                        item("\u{E8A7}", "Pindahkan ke jendela baru", "", Some(Ev::DetachTab(id, None))),
+                        item("\u{E8A7}", "Pindahkan ke jendela baru", "", Some(Ev::DetachTab(id))),
                         item(if muted { "\u{E767}" } else { "\u{E74F}" }, if muted { "Bunyikan tab" } else { "Bisukan tab" }, "", Some(Ev::Mute(id))),
                     ];
                     if self.index(id).is_some_and(|i| self.tabs[i].burn.is_some()) {
@@ -2397,6 +2398,12 @@ impl App {
                     }
                     self.open_ask(t, "Pasang", Some(Ev::Ext(ExtEv::Install(id))), true)
                 }
+                Modal::AskUpdate(setup) => self.open_ask(
+                    "Jendela privat atau profil lain dari Levser masih terbuka. Tutup semuanya dan perbarui sekarang?".into(),
+                    "Perbarui",
+                    Some(Ev::UpdateOver(setup)),
+                    true,
+                ),
                 Modal::AskEngineRestart => self.open_ask(
                     "Setelan ini berlaku setelah mesin web dinyalakan ulang. Semua tab akan dimuat ulang. Lanjutkan sekarang?".into(),
                     "Nyalakan ulang",
@@ -2978,7 +2985,7 @@ impl App {
                     PaletteAction::SavePage => self.command(Cmd::SavePage),
                     PaletteAction::DetachTab => {
                         let id = self.tabs[self.active].id;
-                        self.detach_tab(id, None);
+                        self.modals.push(Modal::Tear(id, None));
                     }
                     PaletteAction::CheckUpdate => {
                         self.section = 8;
@@ -3046,7 +3053,7 @@ impl App {
         self.close_pop();
         self.pop_closed = None;
         if let Some(ev) = ev {
-            post(ev);
+            post_to(self.hwnd, ev);
         }
     }
 

@@ -69,14 +69,15 @@ pub(super) const LOAD: u8 = 9;
 pub(super) const RELOAD: u8 = 10;
 
 impl App {
-    pub(super) fn load_exts(&mut self) {
+    /// `idle`: the web engine is not running yet, so extension folders may be replaced.
+    pub(super) fn load_exts(&mut self, idle: bool) {
         if self.private {
             return;
         }
         let list: Vec<Saved> = load(&self.dir, "ekstensi.json").unwrap_or_default();
         for s in list {
-            // Downloaded updates are installed here, while the web engine is not running yet.
-            if !s.gone {
+            // Downloaded updates are installed here.
+            if idle && !s.gone {
                 let _ = crx::swap(&self.dir, &s.id);
                 let _ = crx::adapt(&crx::folder(&self.dir, &s.id), true);
             }
@@ -99,6 +100,7 @@ impl App {
     fn save_exts(&mut self) {
         let v: Vec<Saved> = self.exts.iter().map(|e| Saved { id: e.id.clone(), on: e.on, gone: e.gone, pin: e.pin, stale: e.stale }).collect();
         Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "ekstensi.json", &v);
+        wins::share(wins::EXTS);
     }
 
     /// The installed ones, with their index in the list.

@@ -579,10 +579,71 @@ pub fn parse_web_suggest(raw: &[u8], engine: usize, max: usize) -> Vec<Bookmark>
 /// Fetch live autocomplete suggestions from the selected search engine (runs on a background thread).
 pub fn fetch_web_suggest(q: &str, engine: usize, max: usize) -> Vec<Bookmark> {
     let Some(url) = suggest_url(q, engine) else { return vec![] };
-    let Ok(raw) = crate::google::http_timeout("GET", &url, "Accept: application/json", &[], 64_000, 2500) else {
+    let Ok(raw) = crate::google::http_kept(&url, "Accept: application/json", 64_000) else {
         return vec![];
     };
     parse_web_suggest(&raw, engine, max)
+}
+
+/// Search suggestions received since Levser was opened; never written to disk. A text typed again (or a letter deleted)
+/// shows its suggestions at once, without asking the search engine again.
+#[derive(Default)]
+pub struct WebSuggest(std::collections::HashMap<(usize, String), Vec<Bookmark>>);
+
+impl WebSuggest {
+    fn key(q: &str) -> String {
+        q.trim().to_lowercase()
+    }
+    pub fn put(&mut self, engine: usize, q: &str, items: Vec<Bookmark>) {
+        if self.0.len() >= 300 {
+            self.0.clear();
+        }
+        self.0.insert((engine, Self::key(q)), items);
+    }
+    pub fn get(&self, engine: usize, q: &str) -> Option<&[Bookmark]> {
+        self.0.get(&(engine, Self::key(q))).map(|v| &v[..])
+    }
+    /// While the answer is on its way: what earlier, shorter texts already brought and still fits.
+    pub fn near(&self, engine: usize, q: &str) -> Vec<Bookmark> {
+        let q = Self::key(q);
+        q.char_indices()
+            .rev()
+            .filter_map(|(i, _)| self.0.get(&(engine, q[..i].trim_end().to_string())))
+            .flatten()
+            .filter(|b| b.title.to_lowercase().starts_with(&q))
+            .cloned()
+            .collect()
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+pub const SUGGEST_MAX: usize = 8;
+
+/// The list below the address box: own bookmarks and history, the search for the text itself, then the web's
+/// suggestions. `fill` keeps the list as long as it was until the answer arrives, so that it does not jump.
+pub fn merge_suggest(q: &str, engine: usize, own: Vec<Bookmark>, web: &[Bookmark], fill: &[Bookmark]) -> Vec<Bookmark> {
+    let q = q.trim();
+    let mut out = own;
+    let me = Bookmark { title: q.into(), url: search(q, engine), folder: SEARCH_SUGGEST.into() };
+    let len = fill.len().min(SUGGEST_MAX);
+    let mut old = fill.iter().filter(|b| b.folder == SEARCH_SUGGEST);
+    let earlier = old.next(); // the text before this letter: only when nothing else is left to fill the list
+    for (b, max) in std::iter::once(&me).chain(web).map(|b| (b, SUGGEST_MAX)).chain(old.chain(earlier).map(|b| (b, len))) {
+        if out.len() < max && !out.iter().any(|o| o.title.to_lowercase() == b.title.to_lowercase()) {
+            out.push(b.clone());
+        }
+    }
+    out
+}
+
+/// Whether `text` contains `low` (already lowercase), without building a lowercase copy of ordinary addresses.
+fn has(text: &str, low: &str) -> bool {
+    if !text.is_ascii() {
+        return text.to_lowercase().contains(low);
+    }
+    text.as_bytes().windows(low.len().max(1)).any(|w| w.eq_ignore_ascii_case(low.as_bytes()))
 }
 
 /// Find suggestions for the address box: bookmarks first, then recent history.
@@ -597,7 +658,7 @@ pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Ve
         .map(|b| (&b.url, &b.title))
         .chain(history.iter().rev().map(|v| (&v.url, &v.title)));
     for (url, title) in all {
-        if (url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
+        if (has(url, &q) || has(title, &q))
             && !out.iter().any(|o| o.url == *url)
         {
             out.push(Bookmark { url: url.clone(), title: title.clone(), ..Default::default() });
@@ -643,6 +704,24 @@ mod tests {
         assert_eq!(geser("a F/x b F/y F/z", 4, 1, false), ("azbxy".into(), 1));
         assert_eq!(geser("a F/x F/y b", 0, 1, false), ("xayb".into(), 1));
         assert_eq!(geser("F/x F/y", 0, 1, true), ("xy".into(), 0));
+    }
+
+    #[test]
+    fn saran_tidak_melompat() {
+        let web = |l: &[&str]| l.iter().map(|t| Bookmark { title: t.to_string(), url: search(t, 0), folder: SEARCH_SUGGEST.into() }).collect::<Vec<_>>();
+        let names = |v: &[Bookmark]| v.iter().map(|b| b.title.clone()).collect::<Vec<_>>();
+        let mut c = WebSuggest::default();
+        c.put(0, "ru", web(&["ru", "rust", "rust lang", "runway"]));
+        assert!(c.get(0, " RU ").is_some() && c.get(1, "ru").is_none() && c.get(0, "rus").is_none());
+        // One more letter: what still fits stays, and the list keeps its length until the answer arrives.
+        let first = merge_suggest("ru", 0, vec![], c.get(0, "ru").unwrap(), &[]);
+        assert_eq!(names(&first), ["ru", "rust", "rust lang", "runway"]);
+        let wait = merge_suggest("rus", 0, vec![], &c.near(0, "rus"), &first);
+        assert_eq!(names(&wait), ["rus", "rust", "rust lang", "runway"]);
+        // The answer replaces the filler.
+        c.put(0, "rus", web(&["russia", "rust"]));
+        assert_eq!(names(&merge_suggest("rus", 0, vec![], c.get(0, "rus").unwrap(), &[])), ["rus", "russia", "rust"]);
+        assert!(has("https://Situs.COM/a", "situs.com") && has("ÉCOLE", "école") && !has("ab", "abc"));
     }
 
     #[test]

@@ -252,6 +252,7 @@ Beri tahu versi baru|Tell me about new versions|Avisar de nuevas versiones|有�
 Levser menanyakan rilis terbaru ke GitHub|Levser asks GitHub for the latest release|Levser consulta en GitHub la última versión|Levser 向 GitHub 查询最新版本|يسأل Levser موقع GitHub عن أحدث إصدار|Levser kiểm tra bản phát hành mới nhất trên GitHub
 Levser {} sudah tersedia|Levser {} is available|Levser {} ya está disponible|Levser {} 已发布|يتوفر Levser {}|Đã có Levser {}
 Levser dibuka ulang setelah diperbarui, tab kamu tetap ada|Levser reopens after updating, and your tabs stay|Levser se reabre tras actualizarse y conserva tus pestañas|更新后 Levser 会重新打开，标签页会保留|يُعاد فتح Levser بعد التحديث، وتبقى علاماتك كما هي|Levser tự mở lại sau khi cập nhật và giữ nguyên các tab
+Jendela privat atau profil lain dari Levser masih terbuka. Tutup semuanya dan perbarui sekarang?|Private windows or other Levser profiles are still open. Close them all and update now?|Aún hay ventanas privadas u otros perfiles de Levser abiertos. ¿Cerrarlos todos y actualizar ahora?|仍有 Levser 隐私窗口或其他个人资料处于打开状态。要全部关闭并立即更新吗？|ما زالت هناك نوافذ خاصة أو ملفات شخصية أخرى من Levser مفتوحة. هل تريد إغلاقها كلها والتحديث الآن؟|Vẫn còn cửa sổ riêng tư hoặc hồ sơ Levser khác đang mở. Đóng tất cả và cập nhật ngay?
 Perbarui|Update|Actualizar|更新|تحديث|Cập nhật
 Mengunduh…|Downloading…|Descargando…|正在下载…|جارٍ التنزيل…|Đang tải…
 Pembaruan gagal. Coba lagi nanti.|The update failed. Try again later.|La actualización falló. Inténtalo más tarde.|更新失败，请稍后重试。|فشل التحديث. حاول لاحقًا.|Cập nhật thất bại. Vui lòng thử lại sau.
@@ -558,7 +559,6 @@ Halaman gagal disimpan.|Could not save the page.|No se pudo guardar la página.|
 Terjemahan gagal.|Translation failed.|Error al traducir.|翻译失败。|فشلت الترجمة.|Dịch thất bại.
 Cari di web|Search web|Buscar en la web|网页搜索|البحث في الويب|Tìm trên web
 Pindahkan ke jendela baru|Move tab to new window|Mover pestaña a nueva ventana|将标签页移至新窗口|نقل علامة التبويب إلى نافذة جديدة|Di chuyển tab sang cửa sổ mới
-Lepas untuk membuka di jendela baru|Release to open in new window|Suelta para abrir en nueva ventana|松开以在新窗口中打开|أفلت لفتحها في نافذة جديدة|Thả để mở trong cửa sổ mới
 Periksa pembaruan|Check for updates|Buscar actualizaciones|检查更新|التحقق من التحديثات|Kiểm tra cập nhật
 Memeriksa pembaruan…|Checking for updates…|Buscando actualizaciones…|正在检查更新…|جارٍ التحقق من التحديثات…|Đang kiểm tra cập nhật…
 Levser sudah versi terbaru (v{})|Levser is up to date (v{})|Levser está actualizado (v{})|Levser 已是最新版本 (v{})|Levser محدث إلى آخر إصدار (v{})|Levser đã là phiên bản mới nhất (v{})

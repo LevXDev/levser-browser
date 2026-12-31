@@ -81,9 +81,18 @@ jobs:
             'dist/Levser-Portable.zip',
             'dist/SHA256SUMS.txt'
           )
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-          } else {
+          # Files of a published release are never replaced: Levser remembers their digest when it finds the update,
+          # so a swap during that time makes every running update fail.
+          $rel = gh release view $tag --json isDraft,assets 2>$null | ConvertFrom-Json
+          if (-not $rel) {
+            # Published only after every file has been uploaded.
             gh release create $tag @assets --title "Levser Browser $tag" --generate-notes
+          } elseif ($rel.isDraft) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -eq 0) { gh release edit $tag --draft=false --latest }
+          } else {
+            $have = @($rel.assets | ForEach-Object { $_.name })
+            if ($have.Count -eq 0) { gh release upload $tag @assets }
+            else { Write-Host "::notice::$tag is already published with files; leaving them as they are." }
           }
+          exit $LASTEXITCODE

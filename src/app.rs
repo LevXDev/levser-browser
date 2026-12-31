@@ -1,7 +1,7 @@
 //! Application state, event handling, and interface painting.
 //!
 //! The important rule: every event enters a queue and is handled one at a time in `drain`. Menus and dialogs (which
-//! run their own message loop) run as a `Modal` after the borrow of `APP` is released, so it is never borrowed
+//! run their own message loop) run as a `Modal` after the borrow of `APPS` is released, so it is never borrowed
 //! twice.
 use crate::engine::{self, Env, View};
 use crate::gfx::*;
@@ -36,17 +36,23 @@ mod intro;
 mod ui;
 #[path = "sync.rs"]
 mod sync;
+#[path = "wins.rs"]
+pub(crate) mod wins;
 
 thread_local! {
-    pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
+    /// One entry per main window of this process.
+    pub static APPS: RefCell<Vec<App>> = const { RefCell::new(Vec::new()) };
+    static QUEUE: RefCell<VecDeque<(To, Ev)>> = const { RefCell::new(VecDeque::new()) };
+    /// The window whose event was handled last; receives the events that belong to no window in particular.
     pub static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Tab ids are unique across all windows, because tabs move between them.
+    static NEXT_ID: Cell<u64> = const { Cell::new(1) };
     /// True while the address box text is changed by the program instead of the user.
     pub static SETTING_TEXT: Cell<bool> = const { Cell::new(false) };
-    /// Full screen is active, so Esc means leaving it.
-    static FULL: Cell<bool> = const { Cell::new(false) };
-    /// Text color, background, and brush of the address box. Kept apart from `APP` because Windows also asks for
-    /// them while `APP` is borrowed (the box would turn white if that failed).
+    /// Windows in full screen, where Esc means leaving it.
+    static FULL: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Text color, background, and brush of the address box. Kept apart from `APPS` because Windows also asks for
+    /// them while `APPS` is borrowed (the box would turn white if that failed).
     pub static EDIT_COLORS: Cell<(COLORREF, COLORREF, HBRUSH)> =
         const { Cell::new((COLORREF(0), COLORREF(0), HBRUSH(std::ptr::null_mut()))) };
 }
@@ -143,7 +149,7 @@ pub enum Ev {
     CloseRight(u64),
     CloseLeft(u64),
     Duplicate(u64),
-    DetachTab(u64, Option<(i32, i32)>),
+    DetachTab(u64),
     Mute(u64),
     Pin(u64),
     Group(u64, u8),
@@ -224,6 +230,8 @@ pub enum Ev {
     LoginDone,
     SyncDone,
     Update,
+    /// The user agreed to close the other Levser processes for the update.
+    UpdateOver(PathBuf),
     /// The first page has content: the background returns to the web's default white.
     Dom(u64),
     /// Check whether the cursor touches the top edge in full screen.
@@ -322,6 +330,14 @@ pub enum Modal {
     ConfirmClearData,
     Private,
     Destroy,
+    /// Let the mouse move this window.
+    DragWindow,
+    /// Move a tab to a window of its own; see `wins::tear`.
+    Tear(u64, Option<(i32, i32)>),
+    /// Close all windows of this process.
+    QuitAll,
+    /// Other Levser processes keep the program file in use; this installer waits for them.
+    AskUpdate(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -506,7 +522,6 @@ pub struct App {
     last_death: Option<Instant>,
     tabs: Vec<Tab>,
     active: usize,
-    next_id: u64,
     closed: Vec<(String, String)>,
     icons: HashMap<String, Rc<Image>>,
     /// Hosts whose logo has been requested since Levser was opened.
@@ -526,8 +541,8 @@ pub struct App {
     /// What is being pressed, and whether it has been dragged: releasing it is then no longer a click.
     held: RECT,
     dragged: bool,
-    /// Tab currently being torn out of the tab strip to detach into a new window.
-    pub(super) tear_tab: Option<u64>,
+    /// Where the mouse button went down.
+    press_at: (i32, i32),
     /// True when this window was opened via `--new-window` / tab tear-off (shares profile, skips overwriting sesi.json).
     detached: bool,
     /// The address was just copied; the check mark goes away on the next click.
@@ -538,7 +553,11 @@ pub struct App {
     shown_url: (u64, String),
     sugg: Vec<Bookmark>,
     sugg_sel: i32,
-    sugg_seq: u64,
+    /// Search suggestions already received.
+    sugg_web: store::WebSuggest,
+    sugg_sent: Option<Instant>,
+    /// The last text the search engine had no answer for.
+    sugg_failed: String,
     minimized: bool,
     page_full: bool,
     user_full: bool,
@@ -597,6 +616,8 @@ pub struct App {
     /// The new version on offer, and whether its installer is being downloaded.
     news: Option<update::News>,
     fetching: bool,
+    /// Percentage of the installer received.
+    fetched: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pub(super) upd_state: UpdateState,
     upd: Option<std::sync::mpsc::Receiver<update::Msg>>,
     asked: Option<Instant>,
@@ -617,8 +638,8 @@ pub struct App {
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
-    sugg_tx: std::sync::mpsc::Sender<(u64, String, Vec<Bookmark>)>,
-    sugg_rx: std::sync::mpsc::Receiver<(u64, String, Vec<Bookmark>)>,
+    sugg_tx: std::sync::mpsc::Sender<(usize, String, Vec<Bookmark>)>,
+    sugg_rx: std::sync::mpsc::Receiver<(usize, String, Vec<Bookmark>)>,
     /// Pre-warmed hidden WebView2 controller ready for instant 0 ms navigation on the next search or tab.
     warm_view: Option<View>,
     warm_creating: bool,
@@ -626,38 +647,104 @@ pub struct App {
     dns_warmed: std::collections::HashSet<String>,
 }
 
-pub fn post(ev: Ev) {
-    QUEUE.with_borrow_mut(|q| q.push_back(ev));
+/// Who an event is for, looked up when it is handled.
+#[derive(Clone, Copy)]
+enum To {
+    Win(HWND),
+    /// The window that holds this tab at that moment.
+    Tab(u64),
+}
+
+impl Ev {
+    /// The tab this event is about.
+    fn tab(&self) -> Option<u64> {
+        use Ev::*;
+        Some(match self {
+            ViewReady(id, _) | Title(id, _) | Source(id, ..) | Loading(id) | Loaded(id, ..) | Nav(id, ..) | Favicon(id, ..) | Audio(id, _)
+            | Download(id, _) | PageFullscreen(id, _) | OpenTab(id, _) | OpenBack(id, _) | Search(id, _) | TrSelection(id, _) | Readable(id, _)
+            | First(id) | CloseTab(id) | DlNew(id, _) | Dom(id) | Pip(id, ..) | TrReq(id, _) | MediaFound(id, _) | MediaPage(id, _)
+            | MediaProbe(id, ..) => *id,
+            _ => return None,
+        })
+    }
+}
+
+fn enqueue(to: To, ev: Ev) {
+    QUEUE.with_borrow_mut(|q| q.push_back((to, ev)));
     let _ = unsafe { PostMessageW(Some(MAIN.get()), WM_DRAIN, WPARAM(0), LPARAM(0)) };
 }
 
-pub fn dispatch(ev: Ev) {
-    QUEUE.with_borrow_mut(|q| q.push_back(ev));
+/// For events that name their tab, and for those without a window of their own.
+pub fn post(ev: Ev) {
+    enqueue(To::Win(MAIN.get()), ev);
+}
+
+pub fn post_to(hwnd: HWND, ev: Ev) {
+    enqueue(To::Win(hwnd), ev);
+}
+
+/// For the window that holds this tab.
+pub fn post_tab(id: u64, ev: Ev) {
+    enqueue(To::Tab(id), ev);
+}
+
+pub fn dispatch(hwnd: HWND, ev: Ev) {
+    QUEUE.with_borrow_mut(|q| q.push_back((To::Win(hwnd), ev)));
     drain();
 }
 
 pub fn drain() {
     loop {
-        let modals = APP.with(|a| {
-            let Ok(mut a) = a.try_borrow_mut() else { return None };
-            let app = a.as_mut()?;
-            let ev = QUEUE.with_borrow_mut(|q| q.pop_front())?;
-            app.handle(ev);
-            // While quitting, messages appear as Windows dialogs because the window is about to close.
-            if !app.modals.iter().any(|m| matches!(m, Modal::Destroy)) {
-                app.flush_modals();
+        let modals = APPS.with(|a| {
+            let Ok(mut apps) = a.try_borrow_mut() else { return None };
+            let (to, ev) = QUEUE.with_borrow_mut(|q| q.pop_front())?;
+            let to = match to {
+                To::Win(h) => h,
+                To::Tab(id) => apps.iter().find(|a| a.index(id).is_some()).map_or(MAIN.get(), |a| a.hwnd),
+            };
+            let mut list = wins::route(&apps, to, &ev);
+            let mut out: Vec<(HWND, Modal)> = Vec::new();
+            let Some(last) = list.pop() else {
+                if let Ev::ViewReady(_, Ok(c)) = ev {
+                    let _ = unsafe { c.Close() }; // its window is gone
+                }
+                return Some(out);
+            };
+            let copies: Vec<(usize, Ev)> = list
+                .into_iter()
+                .filter_map(|i| {
+                    Some((i, match &ev {
+                        Ev::EnvReady(Ok(e)) => Ev::EnvReady(Ok(e.clone())),
+                        Ev::EngineDied => Ev::EngineDied,
+                        Ev::Ext(ExtEv::Blur(h)) => Ev::Ext(ExtEv::Blur(*h)),
+                        _ => return None,
+                    }))
+                })
+                .collect();
+            for (i, ev) in copies.into_iter().chain([(last, ev)]) {
+                MAIN.set(apps[i].hwnd);
+                wins::OTHER_DL.set(apps.iter().enumerate().any(|(j, a)| j != i && a.dl_running()));
+                let app = &mut apps[i];
+                app.handle(ev);
+                // While quitting, messages appear as Windows dialogs because the window is about to close.
+                if !app.modals.iter().any(|m| matches!(m, Modal::Destroy | Modal::QuitAll)) {
+                    app.flush_modals();
+                }
+                let hwnd = app.hwnd;
+                out.extend(std::mem::take(&mut app.modals).into_iter().map(|m| (hwnd, m)));
+                wins::spread(&mut apps, i);
             }
-            Some(std::mem::take(&mut app.modals))
+            Some(out)
         });
         let Some(modals) = modals else { return };
-        for m in modals {
-            run_modal(m);
+        for (hwnd, m) in modals {
+            run_modal(hwnd, m);
         }
     }
 }
 
 pub fn key_to_cmd(vk: u16) -> Option<Cmd> {
-    if VIRTUAL_KEY(vk) == VK_ESCAPE && FULL.get() {
+    if VIRTUAL_KEY(vk) == VK_ESCAPE && FULL.with_borrow(|f| f.contains(&unsafe { GetForegroundWindow() })) {
         return Some(Cmd::Unfull);
     }
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
@@ -748,7 +835,6 @@ impl App {
             last_death: None,
             tabs: vec![],
             active: 0,
-            next_id: 1,
             closed: vec![],
             icons: HashMap::new(),
             icons_asked: Default::default(),
@@ -764,7 +850,7 @@ impl App {
             pressed: None,
             held: RECT::default(),
             dragged: false,
-            tear_tab: None,
+            press_at: (0, 0),
             detached,
             copied: false,
             tab_w: 1,
@@ -773,7 +859,9 @@ impl App {
             shown_url: (0, "\0".into()),
             sugg: vec![],
             sugg_sel: -1,
-            sugg_seq: 0,
+            sugg_web: Default::default(),
+            sugg_sent: None,
+            sugg_failed: String::new(),
             minimized: false,
             page_full: false,
             user_full: false,
@@ -818,6 +906,7 @@ impl App {
             last_sync: None,
             news: None,
             fetching: false,
+            fetched: Default::default(),
             upd_state: UpdateState::Idle,
             upd: None,
             asked: None,
@@ -841,11 +930,14 @@ impl App {
         lang::set(app.set.lang);
         engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
         app.load_dls();
-        app.load_exts();
+        // Another window of this process means the web engine is already running with these extensions.
+        app.load_exts(!detached);
         app.load_icons();
         app.load_account();
         app.load_sync();
-        app.start_sync();
+        if !detached {
+            app.start_sync();
+        }
         app.mem = engine::memory_report(None);
         app.set_edit_font();
         app.apply_mode();
@@ -1096,8 +1188,7 @@ impl App {
 
     fn add_tab(&mut self, url: &str, title: &str) -> usize {
         let internal = url.starts_with("levser://") || url.starts_with("madify://");
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = NEXT_ID.replace(NEXT_ID.get() + 1);
         let blank = self.ext_newtab().filter(|u| u == url).unwrap_or_default();
         let title = if blank.is_empty() { title } else { tr("Tab baru") };
         self.tabs.push(Tab {
@@ -1141,6 +1232,9 @@ impl App {
 
     fn focus_content(&mut self) {
         self.sync();
+        if wins::hold_focus(self.hwnd) {
+            return;
+        }
         match (self.cur().page, &self.tabs[self.active].view) {
             (Page::Web, Some(v)) => v.focus(),
             (Page::Home, _) => self.focus_url(),
@@ -1207,12 +1301,23 @@ impl App {
 
     /// Stop the web engine and start it again so that the DNS choice is used. Other tabs load when opened.
     fn restart_engine(&mut self) {
-        if self.dl_running() {
+        if self.dl_running() || wins::OTHER_DL.get() {
             self.modals.push(Modal::Msg(tr("Tunggu unduhan selesai dulu, lalu coba lagi.").into()));
             return;
         }
+        let pid = self.tabs.iter().filter_map(|t| t.view.as_ref()).chain(&self.warm_view).next().map_or(0, |v| v.process());
+        self.drop_engine();
+        wins::share(wins::ENGINE); // it only stops once every window lets go of it
+        // New settings are refused while the old engine process is still alive.
+        self.ext_job(move || {
+            engine::wait_exit(pid, 5000);
+            Some(crate::crx::Msg::EngineOff)
+        });
+    }
+
+    /// Close every page of this window and wait for a new web engine.
+    fn drop_engine(&mut self) {
         self.dl_guard(None);
-        let pid = self.tabs.iter().find_map(|t| t.view.as_ref()).map_or(0, |v| v.process());
         for t in &mut self.tabs {
             t.view = None;
             t.downloads = 0;
@@ -1228,11 +1333,6 @@ impl App {
         self.page_full = false;
         self.env = None;
         self.env_creating = true;
-        // New settings are refused while the old engine process is still alive.
-        self.ext_job(move || {
-            engine::wait_exit(pid, 5000);
-            Some(crate::crx::Msg::EngineOff)
-        });
     }
 
     pub(super) fn engine_off(&mut self) {
@@ -1299,29 +1399,67 @@ impl App {
 
     fn upgrade(&mut self) {
         let (Some(n), false) = (self.news.clone(), self.fetching) else { return };
-        if self.dl_running() {
+        if self.dl_running() || wins::OTHER_DL.get() {
             self.modals.push(Modal::Msg(tr("Tunggu unduhan selesai dulu, lalu coba lagi.").into()));
             return;
         }
+        let Some((api, trusted)) = update::source() else { return };
         self.fetching = true;
-        let dir = std::env::temp_dir().join("Levser-Update");
+        self.upd_state = UpdateState::Idle;
+        self.fetched.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (dir, part, hwnd) = (std::env::temp_dir().join("Levser-Update"), self.fetched.clone(), self.hwnd.0 as isize);
         self.update_job(move || {
-            Some(match update::fetch(&n, &dir) {
-                Ok(f) => update::Msg::Ready(f),
-                Err(e) => update::Msg::Failed(e),
-            })
+            Some(update::get(&api, &trusted, &n, &dir, &update::WAITS, |p| {
+                part.store(p, std::sync::atomic::Ordering::Relaxed);
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0)) }; // paint it
+            }))
+        });
+    }
+
+    /// "Downloading… 42%"
+    pub(super) fn fetch_label(&self) -> String {
+        match self.fetched.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => tr("Mengunduh…").into(),
+            p => format!("{} {p}%", tr("Mengunduh…")),
+        }
+    }
+
+    /// The installer waits for Levser to close, replaces this exe, then opens it again.
+    fn install_update(&mut self, setup: PathBuf) {
+        let r = std::env::current_exe().and_then(|e| std::process::Command::new(setup).arg("--update").arg(e).spawn());
+        match r {
+            Ok(_) => self.modals.push(Modal::QuitAll),
+            Err(e) => self.update_failed(e.to_string()),
+        }
+    }
+
+    fn update_failed(&mut self, e: String) {
+        self.upd_state = UpdateState::Error(e.clone());
+        self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Pembaruan gagal. Coba lagi nanti."))));
+    }
+
+    /// Ask the private windows and other profiles to close, then install.
+    fn close_others(&mut self, setup: PathBuf) {
+        self.fetching = true;
+        self.update_job(move || {
+            wins::ask_others_to_close();
+            let end = Instant::now() + Duration::from_secs(15);
+            while wins::others_open() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Some(update::Msg::Closed(!wins::others_open(), setup))
         });
     }
 
     fn update_msg(&mut self) {
         let Some(m) = self.upd.as_ref().and_then(|r| r.try_recv().ok()) else { return };
-        let fail = |e: String| Modal::Msg(format!("{}\n\n{e}", tr("Pembaruan gagal. Coba lagi nanti.")));
         match m {
             update::Msg::News(n) => {
                 self.upd_state = UpdateState::Idle;
                 self.news = Some(n);
             }
             update::Msg::UpToDate(v) => {
+                self.fetching = false;
                 self.news = None;
                 self.upd_state = UpdateState::UpToDate(v);
             }
@@ -1329,50 +1467,25 @@ impl App {
                 self.upd_state = UpdateState::Error(e);
             }
             update::Msg::Ready(setup) => {
-                // The installer waits for Levser to close, replaces this exe, then opens it again.
                 self.fetching = false;
-                let r = std::env::current_exe().and_then(|e| std::process::Command::new(setup).arg("--update").arg(e).spawn());
-                match r {
-                    Ok(_) => self.handle(Ev::ForceQuit),
-                    Err(e) => self.modals.push(fail(e.to_string())),
+                if wins::others_open() {
+                    self.modals.push(Modal::AskUpdate(setup));
+                } else {
+                    self.install_update(setup);
+                }
+            }
+            update::Msg::Closed(all, setup) => {
+                self.fetching = false;
+                if all {
+                    self.install_update(setup);
+                } else {
+                    self.modals.push(Modal::AskUpdate(setup));
                 }
             }
             update::Msg::Failed(e) => {
                 self.fetching = false;
-                self.upd_state = UpdateState::Error(e.clone());
-                self.modals.push(fail(e));
+                self.update_failed(e);
             }
-        }
-    }
-
-    /// Detach a tab into its own independent Levser Browser window (supports multi-monitor drop position!).
-    pub(super) fn detach_tab(&mut self, id: u64, screen_pos: Option<(i32, i32)>) {
-        let Some(i) = self.index(id) else { return };
-        let url = {
-            let t = &self.tabs[i];
-            t.page.info().map_or_else(
-                || if t.url.is_empty() { "levser://home".to_string() } else { t.url.clone() },
-                |p| p.1.to_string(),
-            )
-        };
-        let profile = self.current_profile();
-        let res = std::env::current_exe().and_then(|exe| {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--new-window");
-            if self.private {
-                cmd.arg("--private");
-            }
-            if !profile.is_empty() && profile != "default" {
-                cmd.arg(format!("--profile={profile}"));
-            }
-            if let Some((x, y)) = screen_pos {
-                cmd.arg(format!("--pos={x},{y}"));
-            }
-            cmd.arg(&url);
-            cmd.spawn()
-        });
-        if res.is_ok() && self.tabs.len() > 1 {
-            self.close(i, true);
         }
     }
 
@@ -1526,9 +1639,7 @@ impl App {
         if self.dl_busy(None) {
             self.modals.push(Modal::ConfirmQuit);
         } else {
-            self.dl_guard(None);
-            self.save_all();
-            self.modals.push(Modal::Destroy);
+            self.handle(Ev::ForceQuit);
         }
     }
 
@@ -1543,11 +1654,13 @@ impl App {
         ok
     }
     fn save_settings(&mut self) {
+        wins::share(wins::SETTINGS);
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "pengaturan.json", &self.set);
         }
     }
     fn save_marks(&mut self) {
+        wins::share(wins::MARKS);
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "bookmark.json", &self.marks);
         }
@@ -1668,6 +1781,12 @@ impl App {
         }
     }
 
+    /// The history changed: save it later, and show it in the other windows.
+    fn touch_history(&mut self) {
+        self.history_dirty = true;
+        wins::share(wins::HISTORY);
+    }
+
     fn visit(&mut self, i: usize) {
         let t = &self.tabs[i];
         if self.private || t.burn.is_some() || !t.url.starts_with("http") {
@@ -1681,7 +1800,7 @@ impl App {
             let n = self.history.len() - HISTORY_MAX;
             self.history.drain(..n);
         }
-        self.history_dirty = true;
+        self.touch_history();
     }
 
     // ---- events ----
@@ -1738,6 +1857,7 @@ impl App {
                     if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| !burn && v.url == url) {
                         v.title = t.clone();
                         self.history_dirty = true;
+                        wins::share(wins::HISTORY);
                     }
                     self.tabs[i].title = t;
                 }
@@ -1971,7 +2091,7 @@ impl App {
                     self.open_with(&u, burn);
                 }
             }
-            Ev::DetachTab(id, pos) => self.detach_tab(id, pos),
+            Ev::DetachTab(id) => self.modals.push(Modal::Tear(id, None)),
             Ev::Mute(id) => {
                 if let Some(i) = self.index(id) {
                     let t = &mut self.tabs[i];
@@ -2087,7 +2207,7 @@ impl App {
                 let n = self.history.len();
                 if i < n {
                     self.history.remove(n - 1 - i);
-                    self.history_dirty = true;
+                    self.touch_history();
                     self.save_all();
                 }
             }
@@ -2099,8 +2219,9 @@ impl App {
             Ev::PickedImage(p) => self.use_image(p),
             Ev::ClearHistory => {
                 self.history.clear();
-                self.history_dirty = true;
+                self.touch_history();
                 self.closed.clear();
+                self.sugg_web.clear();
                 self.scroll = 0;
                 self.save_all();
             }
@@ -2148,7 +2269,7 @@ impl App {
             Ev::Focus => {
                 // The user may have just returned from Windows settings.
                 self.is_default = crate::shell::is_default();
-                if self.cur().page == Page::Web && !self.minimized {
+                if self.cur().page == Page::Web && !self.minimized && !wins::hold_focus(self.hwnd) {
                     if let Some(v) = &self.cur().view {
                         v.focus();
                     }
@@ -2162,6 +2283,7 @@ impl App {
                 paint = self.tick();
             }
             Ev::Update => self.update_msg(),
+            Ev::UpdateOver(setup) => self.close_others(setup),
             Ev::SceneReady => {
                 if let Some((key, w, h, px)) = self.painting.take().and_then(|r| r.try_recv().ok()) {
                     let dc = unsafe { GetDC(Some(self.hwnd)) };
@@ -2265,7 +2387,6 @@ impl App {
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
                 self.typed = true;
-                self.sugg_seq = self.sugg_seq.wrapping_add(1);
                 let q = self.edit_text();
                 // Pre-warm WebView2 & DNS while the user is typing so pressing Enter navigates in 0 ms!
                 if self.env.is_none() || (!self.private && self.warm_view.is_none() && !self.warm_creating) {
@@ -2277,59 +2398,49 @@ impl App {
                     let h = host_of(&target).to_string();
                     self.warm_dns(&h);
                 }
-                let web_ok = !self.private && self.cur().burn.is_none() && store::suggest_url(&q, self.set.engine).is_some();
-                self.sugg = suggest(&q, &self.marks, &self.history, if web_ok { 4 } else { 7 });
-                self.sugg_sel = -1;
-                self.show_suggest();
-                unsafe {
-                    if web_ok {
-                        SetTimer(Some(self.hwnd), 6, 110, None);
+                if self.web_suggest_ok(&q) {
+                    let known = self.sugg_web.get(self.set.engine, &q).is_some();
+                    self.suggest_now(&q, !known);
+                    // The first letter asks at once; while typing on, at most every 30 ms.
+                    if known {
+                        let _ = unsafe { KillTimer(Some(self.hwnd), 6) };
+                    } else if self.sugg_sent.is_none_or(|t| t.elapsed() > Duration::from_millis(30)) {
+                        self.ask_suggest(q);
                     } else {
-                        let _ = KillTimer(Some(self.hwnd), 6);
+                        unsafe { SetTimer(Some(self.hwnd), 6, 30, None) };
                     }
+                } else {
+                    self.sugg = suggest(&q, &self.marks, &self.history, 7);
+                    self.sugg_sel = -1;
+                    self.show_suggest();
+                    let _ = unsafe { KillTimer(Some(self.hwnd), 6) };
                 }
                 paint = false;
             }
             Ev::SuggestTick => {
                 let _ = unsafe { KillTimer(Some(self.hwnd), 6) };
-                if !self.private && self.cur().burn.is_none() && unsafe { GetFocus() } == self.edit {
-                    let q = self.edit_text();
-                    let seq = self.sugg_seq;
-                    let engine = self.set.engine;
-                    if store::suggest_url(&q, engine).is_some() {
-                        let tx = self.sugg_tx.clone();
-                        let hwnd = self.hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            let items = store::fetch_web_suggest(&q, engine, 6);
-                            if !items.is_empty() && tx.send((seq, q, items)).is_ok() {
-                                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_SUGGEST, WPARAM(0), LPARAM(0)) };
-                            }
-                        });
-                    }
+                let q = self.edit_text();
+                if self.typed && unsafe { GetFocus() } == self.edit && self.web_suggest_ok(&q) {
+                    self.ask_suggest(q);
                 }
                 paint = false;
             }
             Ev::SuggestMsg => {
-                let mut latest = None;
-                while let Ok(msg) = self.sugg_rx.try_recv() {
-                    latest = Some(msg);
-                }
-                if let Some((seq, q, web)) = latest {
-                    if seq == self.sugg_seq && self.edit_text() == q && unsafe { GetFocus() } == self.edit {
-                        let mut out = suggest(&q, &self.marks, &self.history, 3);
-                        for item in web {
-                            let key = item.title.to_lowercase();
-                            if !out.iter().any(|o| o.title.to_lowercase() == key) {
-                                out.push(item);
-                                if out.len() >= 8 {
-                                    break;
-                                }
-                            }
-                        }
-                        self.sugg = out;
-                        self.sugg_sel = -1;
-                        self.show_suggest();
+                let mut got = false;
+                while let Ok((engine, q, web)) = self.sugg_rx.try_recv() {
+                    // An answer to an earlier text also helps: it may already contain what is being typed.
+                    got |= engine == self.set.engine;
+                    if web.is_empty() {
+                        self.sugg_failed = q;
+                    } else {
+                        self.sugg_web.put(engine, &q, web);
                     }
+                }
+                let q = self.edit_text();
+                // Not while the user walks through the list with the arrow keys.
+                if got && self.typed && !self.sugg.is_empty() && self.sugg_sel < 0 && unsafe { GetFocus() } == self.edit && self.web_suggest_ok(&q) {
+                    let wait = self.sugg_web.get(self.set.engine, &q).is_none() && self.sugg_failed != q;
+                    self.suggest_now(&q, wait);
                 }
                 paint = false;
             }
@@ -2470,7 +2581,8 @@ impl App {
             Ev::SuggestClick(y) => {
                 let i = ((y - self.s(4)) / self.s(38)).max(0) as usize;
                 if let Some(b) = self.sugg.get(i) {
-                    let u = b.url.clone();
+                    let own = b.folder == store::SEARCH_SUGGEST; // the user's own search engine, when there is one
+                    let u = if own { store::search_with_custom(&b.title, self.set.engine, &self.set.custom_engine) } else { b.url.clone() };
                     self.navigate(&u);
                 }
             }
@@ -2574,7 +2686,9 @@ impl App {
             Ev::ForceQuit => {
                 self.dl_guard(None);
                 self.save_all();
+                self.keep_orphans();
                 self.modals.push(Modal::Destroy);
+                return;
             }
             Ev::PopMove(x, y) => {
                 self.pop_move(x, y);
@@ -2697,6 +2811,7 @@ impl App {
                 if !self.set.downloads.is_empty() {
                     v.download_dir(&self.set.downloads);
                 }
+                v.reparent(self.hwnd); // the tab may have moved to this window in the meantime
                 v.bounds(web);
                 v.show(false);
                 let t = &mut self.tabs[i];
@@ -3070,7 +3185,7 @@ impl App {
         if !visits.is_empty() && !self.private {
             let n = self.history.len();
             self.history = sync::merge_history(visits, &self.history);
-            self.history_dirty = true;
+            self.touch_history();
             msg = trf("{} bookmark dan {} riwayat ditambahkan. Yang sudah ada tidak digandakan.", &[&marks, &self.history.len().saturating_sub(n)]);
         }
         if none {
@@ -3109,7 +3224,12 @@ impl App {
     /// Match the child windows (address box, web page) with the state.
     fn sync(&mut self) {
         self.apply_fullscreen();
-        FULL.set(self.user_full);
+        FULL.with_borrow_mut(|f| {
+            f.retain(|h| *h != self.hwnd);
+            if self.user_full {
+                f.push(self.hwnd);
+            }
+        });
         let mut r = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
         let top = self.chrome_h();
@@ -3203,6 +3323,35 @@ impl App {
         SETTING_TEXT.set(false);
     }
 
+    /// Whether this text may be sent to the search engine for suggestions.
+    fn web_suggest_ok(&mut self, q: &str) -> bool {
+        !self.private && self.cur().burn.is_none() && store::suggest_url(q, self.set.engine).is_some()
+    }
+
+    /// Show what is known for this text right away. `wait`: the search engine's answer is still on its way.
+    fn suggest_now(&mut self, q: &str, wait: bool) {
+        let own = suggest(q, &self.marks, &self.history, 3);
+        let web = match self.sugg_web.get(self.set.engine, q) {
+            Some(w) => w.to_vec(),
+            None => self.sugg_web.near(self.set.engine, q),
+        };
+        let fill = if wait { std::mem::take(&mut self.sugg) } else { vec![] };
+        self.sugg = store::merge_suggest(q, self.set.engine, own, &web, &fill);
+        self.sugg_sel = -1;
+        self.show_suggest();
+    }
+
+    fn ask_suggest(&mut self, q: String) {
+        self.sugg_sent = Some(Instant::now());
+        let (tx, hwnd, engine) = (self.sugg_tx.clone(), self.hwnd.0 as isize, self.set.engine);
+        std::thread::spawn(move || {
+            let items = store::fetch_web_suggest(&q, engine, 10);
+            if tx.send((engine, q, items)).is_ok() {
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_SUGGEST, WPARAM(0), LPARAM(0)) };
+            }
+        });
+    }
+
     fn show_suggest(&mut self) {
         if self.sugg.is_empty() {
             self.hide_suggest();
@@ -3221,7 +3370,6 @@ impl App {
     }
 
     fn hide_suggest(&mut self) {
-        self.sugg_seq = self.sugg_seq.wrapping_add(1);
         self.sugg.clear();
         self.sugg_sel = -1;
         unsafe {
@@ -3371,17 +3519,11 @@ impl App {
         if button == 0 {
             self.held = self.hits.iter().rev().find(|(r, _)| hit(r, x, y)).map_or(RECT::default(), |h| h.0);
             self.pressed = h;
+            self.press_at = (x, y);
         }
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) {
-        if let Some(id) = self.tear_tab.take() {
-            self.pressed = None;
-            let mut pt = POINT::default();
-            let pos = unsafe { GetCursorPos(&mut pt).is_ok() }.then_some((pt.x, pt.y));
-            self.detach_tab(id, pos);
-            return;
-        }
         if self.drop_drag() {
             return;
         }
@@ -3465,7 +3607,7 @@ impl App {
                     let n = self.history.len();
                     if i < n {
                         self.history.remove(n - 1 - i);
-                        self.history_dirty = true;
+                        self.touch_history();
                     }
                 }
                 Page::Bookmarks => match self.mark_rows().get(i) {
@@ -3486,26 +3628,15 @@ impl App {
                 y > self.tool_y() + self.s(24) || y < -self.s(28)
             };
             if torn_out {
-                // Single-tab window: hand off smoothly to native Windows window-move (glides onto any monitor!).
-                if self.tabs.len() == 1 {
-                    self.pressed = None;
-                    self.tear_tab = None;
-                    unsafe {
-                        let _ = ReleaseCapture();
-                        SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
-                    }
-                    return true;
-                }
-                let changed = self.tear_tab != Some(id);
-                self.tear_tab = Some(id);
-                unsafe {
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
-                        SetCursor(Some(cur));
-                    }
-                }
-                return changed;
+                // From here on Windows itself moves the window: this one, or a new one that takes the tab along.
+                self.pressed = None;
+                self.modals.push(if self.tabs.len() == 1 {
+                    Modal::DragWindow
+                } else {
+                    Modal::Tear(id, Some((self.press_at.0 - self.held.left, self.press_at.1 - self.held.top)))
+                });
+                return true;
             }
-            let cleared_tear = self.tear_tab.take().is_some();
             let at = if self.set.side_tabs { (y - self.content.top - self.s(46) + self.side_scroll).max(0) / self.s(37) } else { (x - self.s(10)) / self.tab_w.max(1) };
             let to = at.clamp(0, self.tabs.len() as i32 - 1) as usize;
             if let Some(from) = self.index(id).filter(|f| *f != to) {
@@ -3514,11 +3645,6 @@ impl App {
                 self.active = to;
                 return true;
             }
-            if cleared_tear {
-                return true;
-            }
-        } else if !left && self.tear_tab.take().is_some() {
-            return true;
         }
         if let (true, Some(p @ (Hit::Group(_) | Hit::Mark(_) | Hit::Folder(_) | Hit::Row(_)))) = (left, self.pressed) {
             if self.drag(p, x, y) {
@@ -3629,62 +3755,65 @@ fn when(unix: u64) -> String {
 }
 
 /// Only what needs a Windows dialog or closes the window; the rest is drawn in `ui`.
-fn run_modal(m: Modal) {
+fn run_modal(hwnd: HWND, m: Modal) {
     match m {
         Modal::PickImage => {
-            if let Some(p) = crate::pick_image(MAIN.get()) {
-                dispatch(Ev::PickedImage(p));
+            if let Some(p) = crate::pick_image(hwnd) {
+                dispatch(hwnd, Ev::PickedImage(p));
             }
         }
         Modal::ImportFile => {
-            if let Some(p) = crate::pick_marks(MAIN.get()) {
-                dispatch(Ev::Import(p));
+            if let Some(p) = crate::pick_marks(hwnd) {
+                dispatch(hwnd, Ev::Import(p));
             }
         }
         Modal::ExportMarks => {
-            if let Some(p) = crate::save_marks_as(MAIN.get()) {
-                dispatch(Ev::ExportMarks(p));
+            if let Some(p) = crate::save_marks_as(hwnd) {
+                dispatch(hwnd, Ev::ExportMarks(p));
             }
         }
         Modal::SavePage(title, html) => {
-            if let Some(p) = crate::save_page_as(MAIN.get(), &title) {
+            if let Some(p) = crate::save_page_as(hwnd, &title) {
                 let res = std::fs::write(&p, html.as_bytes()).map(|_| p).map_err(|e| e.to_string());
-                dispatch(Ev::PageSaved(res));
+                dispatch(hwnd, Ev::PageSaved(res));
             }
         }
         Modal::LoadCrx => {
-            if let Some(p) = crate::pick_crx(MAIN.get()) {
-                dispatch(Ev::CrxPicked(p));
+            if let Some(p) = crate::pick_crx(hwnd) {
+                dispatch(hwnd, Ev::CrxPicked(p));
             }
         }
         Modal::LoadFolder => {
-            match crate::pick_folder(MAIN.get(), tr("Pilih folder ekstensi")) {
-                Ok(Some(p)) => dispatch(Ev::FolderPicked(p)),
+            match crate::pick_folder(hwnd, tr("Pilih folder ekstensi")) {
+                Ok(Some(p)) => dispatch(hwnd, Ev::FolderPicked(p)),
                 Ok(None) => {}
-                Err(e) => run_modal(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dipasang.")))),
+                Err(e) => run_modal(hwnd, Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dipasang.")))),
             }
         }
         Modal::DownloadDir => {
-            if let Ok(Some(p)) = crate::pick_folder(MAIN.get(), tr("Pilih folder unduhan")) {
-                dispatch(Ev::DownloadDir(p));
+            if let Ok(Some(p)) = crate::pick_folder(hwnd, tr("Pilih folder unduhan")) {
+                dispatch(hwnd, Ev::DownloadDir(p));
             }
         }
         Modal::Msg(t) => unsafe {
-            MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Levser Browser"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(Some(hwnd), &HSTRING::from(t), w!("Levser Browser"), MB_OK | MB_ICONINFORMATION);
         },
         Modal::Private => {
             let r = std::env::current_exe().and_then(|e| {
                 // A private window uses the settings of the profile that opened it.
-                let profile = APP.with(|a| a.borrow().as_ref().map(|a| a.current_profile())).unwrap_or_default();
+                let profile = wins::with_app(hwnd, |a| a.current_profile()).unwrap_or_default();
                 std::process::Command::new(e).arg("--private").arg(format!("--profile={profile}")).spawn()
             });
             if let Err(e) = r {
-                run_modal(Modal::Msg(format!("{}\n\n{e}", tr("Jendela privat gagal dibuka."))));
+                run_modal(hwnd, Modal::Msg(format!("{}\n\n{e}", tr("Jendela privat gagal dibuka."))));
             }
         }
         Modal::Destroy => {
-            let _ = unsafe { DestroyWindow(MAIN.get()) };
+            let _ = unsafe { DestroyWindow(hwnd) };
         }
+        Modal::DragWindow => wins::drag_window(hwnd),
+        Modal::Tear(id, grab) => wins::tear(hwnd, id, grab),
+        Modal::QuitAll => wins::quit_all(),
         _ => {}
     }
 }

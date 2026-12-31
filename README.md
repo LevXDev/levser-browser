@@ -15,6 +15,12 @@
   <img src="screenshot/home-en.png" width="88%" alt="Levser Browser New Tab Page">
 </p>
 
+## What's New in v1.2.2
+
+- **Live Tab Tear-Off** — Pull a tab out and its window follows your mouse right away, across monitors, without reloading the page. Drop it on another window's tab bar to put it back.
+- **Faster, Steadier Search Suggestions** — Suggestions show up from the first letter, and the list no longer jumps while you type.
+- **Reliable Updates** — Download progress, automatic retries, and a fix for "update failed".
+
 ## What's New in v1.2.1 (Turbo Navigation & Search Update)
 
 - **Instant Pre-Warmed Search & Website Launch (`~40 ms` dispatch)** — Background WebView2 warmup + a pre-initialized spare `View` pool + speculative OS DNS pre-resolution while typing eliminate cold controller startup lag when searching or opening new tabs.
@@ -112,7 +118,7 @@ Measured side-by-side on the **same machine** with isolated clean profiles (`LEV
 
 ### Feature Comparison
 
-| Feature | **Levser Browser v1.2.1** | **Brave Browser** | **Google Chrome** |
+| Feature | **Levser Browser v1.2.2** | **Brave Browser** | **Google Chrome** |
 | :--- | :---: | :---: | :---: |
 | **UI & Shell Language** | **100% Native Rust (Win32 + GDI+)** | C++ Chromium Views | C++ Chromium Views |
 | **Built-in Ad & Tracker Blocker** | **Brave `adblock-rust` (`154,184` rules, `100/100`)** + YouTube engine | **Brave `adblock-rust`** (full lists) | None (requires extension; MV3 limits) |
