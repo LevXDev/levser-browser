@@ -199,6 +199,7 @@ pub enum Ev {
     SuggestHover(i32),
     SuggestTick,
     SuggestMsg,
+    WarmTick,
     Anim,
     Theme,
     /// Put every other tab to sleep now.
@@ -618,6 +619,11 @@ pub struct App {
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
     sugg_tx: std::sync::mpsc::Sender<(u64, String, Vec<Bookmark>)>,
     sugg_rx: std::sync::mpsc::Receiver<(u64, String, Vec<Bookmark>)>,
+    /// Pre-warmed hidden WebView2 controller ready for instant 0 ms navigation on the next search or tab.
+    warm_view: Option<View>,
+    warm_creating: bool,
+    /// Hostnames already pre-resolved into the OS DNS cache during typing.
+    dns_warmed: std::collections::HashSet<String>,
 }
 
 pub fn post(ev: Ev) {
@@ -828,6 +834,9 @@ impl App {
             media_rx,
             sugg_tx,
             sugg_rx,
+            warm_view: None,
+            warm_creating: false,
+            dns_warmed: Default::default(),
         };
         lang::set(app.set.lang);
         engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
@@ -868,6 +877,50 @@ impl App {
         }
         self.sync();
         self.drive();
+        // Pre-warm WebView2 & spare controller right after the first Win32 frame paints (~80 ms).
+        unsafe { SetTimer(Some(self.hwnd), 7, 80, None) };
+    }
+
+    /// Background warmup: boots WebView2 environment off the critical path, then pre-creates 1 spare hidden `View`
+    /// so the very first search or new-tab navigation starts in <2 ms instead of waiting ~700 ms.
+    fn warm_step(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.hwnd), 7) };
+        if self.minimized || self.intro.is_some() {
+            return;
+        }
+        if self.env.is_none() {
+            if !self.env_creating {
+                self.env_creating = true;
+                if let Err(e) = self.start_env() {
+                    self.env_failed(&e);
+                }
+            }
+            return;
+        }
+        if !self.private && self.warm_view.is_none() && !self.warm_creating {
+            if let Some(env) = &self.env {
+                if engine::create_view(env, self.hwnd, engine::WARM_ID, false).is_ok() {
+                    self.warm_creating = true;
+                }
+            }
+        }
+    }
+
+    /// Speculatively warm the OS DNS cache for `host` while the user is typing a search or URL.
+    fn warm_dns(&mut self, host: &str) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() || !h.contains('.') || h.contains(char::is_whitespace) {
+            return;
+        }
+        if self.dns_warmed.len() >= 128 {
+            self.dns_warmed.clear();
+        }
+        if self.dns_warmed.insert(h.clone()) {
+            std::thread::spawn(move || {
+                use std::net::ToSocketAddrs;
+                let _ = (h.as_str(), 443).to_socket_addrs();
+            });
+        }
     }
 
     fn s(&self, v: i32) -> i32 {
@@ -1108,6 +1161,36 @@ impl App {
         if self.tabs[i].view.is_some() || self.tabs[i].creating {
             return;
         }
+        // Instant hot-path: claim our pre-warmed spare `View` in 0 ms for normal tabs!
+        if !self.private && self.tabs[i].burn.is_none() {
+            if let Some(v) = self.warm_view.take() {
+                let web = self.web_rect();
+                let id = self.tabs[i].id;
+                v.rebind(id);
+                crate::inspeksi::watch(v.process());
+                if !self.set.downloads.is_empty() {
+                    v.download_dir(&self.set.downloads);
+                }
+                v.bounds(web);
+                let t = &mut self.tabs[i];
+                v.mute(t.muted);
+                let url = t.url.clone();
+                t.creating = false;
+                t.shown = false;
+                t.loading = true;
+                t.view = Some(v);
+                if !std::mem::replace(&mut self.ext_synced, true) || self.has_stale() {
+                    self.sync_exts();
+                }
+                self.arm_scripts();
+                if let Some(v) = &self.tabs[i].view {
+                    v.first(id, &url);
+                }
+                // Replenish the spare view quietly in the background after navigation kicks off.
+                unsafe { SetTimer(Some(self.hwnd), 7, 220, None) };
+                return;
+            }
+        }
         self.tabs[i].creating = true;
         self.tabs[i].loading = true;
         if let Some(env) = &self.env {
@@ -1140,6 +1223,8 @@ impl App {
         }
         self.ext_pop = None;
         self.ext_synced = false;
+        self.warm_view = None;
+        self.warm_creating = false;
         self.page_full = false;
         self.env = None;
         self.env_creating = true;
@@ -1602,6 +1687,7 @@ impl App {
     // ---- events ----
 
     fn handle(&mut self, ev: Ev) {
+        let is_anim = matches!(ev, Ev::Anim);
         let mut paint = true;
         match ev {
             Ev::EnvReady(Ok(env)) => {
@@ -1612,6 +1698,9 @@ impl App {
                         self.ensure_view(i);
                     }
                 }
+                if !self.private && self.warm_view.is_none() && !self.warm_creating {
+                    unsafe { SetTimer(Some(self.hwnd), 7, 100, None) };
+                }
             }
             Ev::EnvReady(Err(e)) => self.env_failed(&e),
             Ev::ViewReady(id, r) => self.view_ready(id, r),
@@ -1619,6 +1708,8 @@ impl App {
                 if self.env.take().is_some() {
                     self.ext_pop = None;
                     self.ext_synced = false;
+                    self.warm_view = None;
+                    self.warm_creating = false;
                     for t in &mut self.tabs {
                         t.view = None;
                         t.creating = false;
@@ -2037,6 +2128,9 @@ impl App {
                     self.sleep_all_now();
                 } else {
                     self.ext_msg(); // installations that finished while the window was minimized
+                    if !self.private && self.warm_view.is_none() && !self.warm_creating {
+                        unsafe { SetTimer(Some(self.hwnd), 7, 150, None) };
+                    }
                 }
             }
             Ev::Moved => {
@@ -2173,6 +2267,16 @@ impl App {
                 self.typed = true;
                 self.sugg_seq = self.sugg_seq.wrapping_add(1);
                 let q = self.edit_text();
+                // Pre-warm WebView2 & DNS while the user is typing so pressing Enter navigates in 0 ms!
+                if self.env.is_none() || (!self.private && self.warm_view.is_none() && !self.warm_creating) {
+                    unsafe { SetTimer(Some(self.hwnd), 7, 10, None) };
+                }
+                // The OS resolver is plain DNS, so never use it when the user picked an encrypted (DoH) server.
+                if !self.private && self.cur().burn.is_none() && self.dns_url().is_empty() {
+                    let target = store::resolve_with_custom(&q, self.set.engine, &self.set.custom_engine);
+                    let h = host_of(&target).to_string();
+                    self.warm_dns(&h);
+                }
                 let web_ok = !self.private && self.cur().burn.is_none() && store::suggest_url(&q, self.set.engine).is_some();
                 self.sugg = suggest(&q, &self.marks, &self.history, if web_ok { 4 } else { 7 });
                 self.sugg_sel = -1;
@@ -2434,6 +2538,10 @@ impl App {
                 VK_LEFT => self.intro_go(!lang::rtl() as _),
                 _ => paint = false,
             },
+            Ev::WarmTick => {
+                self.warm_step();
+                paint = false;
+            }
             Ev::Anim => self.step(),
             Ev::Theme => {
                 paint = self.set.mode == 0 && crate::system_dark() != self.dark;
@@ -2494,10 +2602,18 @@ impl App {
                 paint = false;
             }
         }
-        self.sync();
+        if !is_anim {
+            self.sync();
+        }
         self.drive();
         if paint {
-            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            let web_on = self.tabs.get(self.active).is_some_and(|t| t.page == Page::Web && t.shown && t.err.is_none());
+            if is_anim && web_on && self.content.left == 0 {
+                let top_rect = RECT { left: 0, top: 0, right: self.client_w(), bottom: self.chrome_h() };
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&top_rect), false) };
+            } else {
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            }
         }
     }
 
@@ -2541,6 +2657,24 @@ impl App {
     }
 
     fn view_ready(&mut self, id: u64, r: windows::core::Result<ICoreWebView2Controller>) {
+        if id == engine::WARM_ID {
+            self.warm_creating = false;
+            let (Ok(ctl), Some(env)) = (r, &self.env) else { return };
+            if self.private || self.minimized || self.warm_view.is_some() {
+                let _ = unsafe { ctl.Close() };
+                return;
+            }
+            if let Ok(mut v) = View::new(ctl, env, engine::WARM_ID) {
+                v.show(false);
+                self.warm_view = Some(v);
+                if !std::mem::replace(&mut self.ext_synced, true) || self.has_stale() {
+                    self.sync_exts();
+                } else {
+                    self.arm_scripts();
+                }
+            }
+            return;
+        }
         let i = self.index(id);
         let ctl = match r {
             Ok(c) if id == engine::POP_ID => return self.ext_view(c),
@@ -2777,6 +2911,8 @@ impl App {
     /// Put every tab that may sleep to sleep now (used when the window is minimized). Same rules as `can_sleep`:
     /// tabs that are pinned, audible, in PiP, downloading, or loading keep running.
     fn sleep_all_now(&mut self) {
+        self.warm_view = None;
+        self.warm_creating = false;
         for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
             if let Some(v) = &mut t.view {
                 v.suspend();

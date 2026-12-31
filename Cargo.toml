@@ -1,6 +1,6 @@
 [package]
 name = "levser"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Levser Browser — ultra-fast, low-RAM Windows browser written in Rust with Brave adblock-rust and Chrome extension support"
 repository = "https://github.com/LevXDev/levser-browser"

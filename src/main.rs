@@ -509,6 +509,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             4 => Ev::Peek,
             5 => Ev::SideTick,
             6 => Ev::SuggestTick,
+            7 => Ev::WarmTick,
             _ => Ev::Tick,
         }),
         WM_SETTINGCHANGE => dispatch(Ev::Theme),

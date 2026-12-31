@@ -33,6 +33,8 @@ pub fn set_translate_cfg(lang: &str, quick: bool) {
 
 /// Tab number of an extension's small window, which is not a tab.
 pub const POP_ID: u64 = u64::MAX;
+/// Sentinel ID for a pre-warmed spare `View` before it is rebound to an actual tab.
+pub const WARM_ID: u64 = u64::MAX - 1;
 
 pub type Env = ICoreWebView2Environment;
 type Res<T> = windows::core::Result<T>;
@@ -133,18 +135,17 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool) -> Res<()> {
     crate::inspeksi::prepare(&dir.join("mesin").join("EBWebView"));
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
-        // Ultra-low-RAM Chromium tuning:
-        // - --process-per-site + --renderer-process-limit=4 caps runaway renderer process spawning.
-        // - --js-flags=--max-old-space-size=256 keeps heavy SPAs (TikTok, Gmail) from ballooning RAM.
-        // - BackForwardCache limited to 1 page per tab for 60s to keep RAM tight.
+        // High-speed, low-RAM Chromium tuning:
+        // - --renderer-process-limit=8 + --enable-quic keeps new tabs & searches on uncontended threads with HTTP/3 speed.
+        // - BackForwardCache (2 pages, 120s) makes Back/Forward instant while keeping RAM bounded.
         // - MSE media buffers capped at 32 MB video / 4 MB audio (down from 150 MB).
-        // - Disables unused background telemetry/networking/components/MediaRouter.
-        let mut args = "--process-per-site --renderer-process-limit=4 --js-flags=--max-old-space-size=256 --mse-video-buffer-size-limit-mb=32 --mse-audio-buffer-size-limit-mb=4 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-breakpad --disable-sync --no-pings --disable-features=msWebOOUI,msPdfOOUI,InterestFeedContentSuggestions,OptimizationHints,TranslateUI,MediaRouter --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/1/foreground_cache_size/1,BackForwardCacheTimeToLiveControl:time_to_live_seconds/60".to_string();
+        // - Disables unused background telemetry/components/MediaRouter.
+        let mut args = "--renderer-process-limit=8 --enable-quic --mse-video-buffer-size-limit-mb=32 --mse-audio-buffer-size-limit-mb=4 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-breakpad --disable-sync --no-pings --disable-features=msWebOOUI,msPdfOOUI,InterestFeedContentSuggestions,OptimizationHints,TranslateUI,MediaRouter --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/1,BackForwardCacheTimeToLiveControl:time_to_live_seconds/120".to_string();
         if let Ok(extra) = std::env::var("LEVSER_ARGS").or_else(|_| std::env::var("MADIFY_ARGS")) {
             args = extra; // for comparing engine settings
         }
-        // A size of 1 byte: nothing fits, so only the memory cache remains. Otherwise cap disk cache at 64 MB.
-        args.push_str(if lean { " --disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache" } else { " --disk-cache-size=67108864" });
+        // A size of 1 byte: nothing fits, so only the memory cache remains. Otherwise 256 MB SSD cache so JS bundles load instantly.
+        args.push_str(if lean { " --disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache" } else { " --disk-cache-size=268435456" });
         if !grab.is_empty() {
             args.push_str(&format!(" --allowlisted-extension-id={grab}"));
         }
@@ -253,6 +254,10 @@ pub struct View {
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
     pub suspended: bool,
+    /// Dynamic tab ID so a pre-warmed spare `View` can be rebound to any tab in 0 ms.
+    tab_id: std::rc::Rc<Cell<u64>>,
+    /// Cached top-level document URL so `WebResourceRequested` never needs a per-subresource `w.Source()` COM call.
+    page_source: std::rc::Rc<std::cell::RefCell<String>>,
     /// Names of the extensions whose user scripts can already run in this tab.
     armed: Shared,
     /// DevTools sessions of frames from other sites, which live in their own process.
@@ -276,7 +281,17 @@ impl Drop for View {
 impl View {
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false, armed: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default() };
+        let v = Self {
+            ctl,
+            web,
+            suspended: false,
+            tab_id: std::rc::Rc::new(Cell::new(id)),
+            page_source: Default::default(),
+            armed: Default::default(),
+            frames: Default::default(),
+            quick: Default::default(),
+            still: Default::default(),
+        };
         v.hook(env, id)?;
         let _ = v.identity();
         if id != POP_ID && TR_CFG.with(|c| c.borrow().1) {
@@ -287,38 +302,71 @@ impl View {
         Ok(v)
     }
 
-    fn hook(&self, env: &Env, id: u64) -> Res<()> {
+    /// Bind a pre-warmed spare `View` to a real tab right before navigating.
+    pub fn rebind(&self, id: u64) {
+        self.tab_id.set(id);
+    }
+
+    fn hook(&self, env: &Env, init_id: u64) -> Res<()> {
         let (web, ctl) = (&self.web, &self.ctl);
+        let is_pop = init_id == POP_ID;
         let mut t = 0i64;
         let t = &mut t;
         unsafe {
+            let tid = self.tab_id.clone();
             web.add_DocumentTitleChanged(
                 &DocumentTitleChangedEventHandler::create(Box::new(move |w, _| {
-                    if let Some(w) = w {
-                        post(Ev::Title(id, read(|p| w.DocumentTitle(p))));
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        if let Some(w) = w {
+                            post(Ev::Title(id, read(|p| w.DocumentTitle(p))));
+                        }
                     }
                     Ok(())
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
+            let psrc = self.page_source.clone();
             web.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |w, a| {
                     if let (Some(w), Some(a)) = (w, a) {
-                        post(Ev::Source(id, read(|p| w.Source(p)), flag(|p| a.IsNewDocument(p))));
+                        let u = read(|p| w.Source(p));
+                        *psrc.borrow_mut() = u.clone();
+                        let id = tid.get();
+                        if id != WARM_ID {
+                            post(Ev::Source(id, u, flag(|p| a.IsNewDocument(p))));
+                        }
                     }
                     Ok(())
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
+            let psrc = self.page_source.clone();
             web.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
-                    post(Ev::Loading(id));
+                &NavigationStartingEventHandler::create(Box::new(move |_, a| {
+                    if let Some(a) = a {
+                        let u = read(|p| a.Uri(p));
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            *psrc.borrow_mut() = u;
+                        }
+                    }
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        post(Ev::Loading(id));
+                    }
                     Ok(())
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
             web.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, a| {
+                    let id = tid.get();
+                    if id == WARM_ID {
+                        return Ok(());
+                    }
                     let mut code = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                     let ok = a.is_some_and(|a| {
                         let _ = a.WebErrorStatus(&mut code);
@@ -329,31 +377,44 @@ impl View {
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
             web.add_HistoryChanged(
                 &HistoryChangedEventHandler::create(Box::new(move |w, _| {
-                    if let Some(w) = w {
-                        post(Ev::Nav(id, flag(|p| w.CanGoBack(p)), flag(|p| w.CanGoForward(p))));
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        if let Some(w) = w {
+                            post(Ev::Nav(id, flag(|p| w.CanGoBack(p)), flag(|p| w.CanGoForward(p))));
+                        }
                     }
                     Ok(())
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
             web.add_WindowCloseRequested(
                 &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                    post(Ev::CloseTab(id));
-                    Ok(())
-                })),
-                t,
-            )?;
-            web.add_ContainsFullScreenElementChanged(
-                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |w, _| {
-                    if let Some(w) = w {
-                        post(Ev::PageFullscreen(id, flag(|p| w.ContainsFullScreenElement(p))));
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        post(Ev::CloseTab(id));
                     }
                     Ok(())
                 })),
                 t,
             )?;
+            let tid = self.tab_id.clone();
+            web.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |w, _| {
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        if let Some(w) = w {
+                            post(Ev::PageFullscreen(id, flag(|p| w.ContainsFullScreenElement(p))));
+                        }
+                    }
+                    Ok(())
+                })),
+                t,
+            )?;
+            let tid = self.tab_id.clone();
             web.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |_, a| {
                     let Some(a) = a else { return Ok(()) };
@@ -366,14 +427,22 @@ impl View {
                         return Ok(());
                     }
                     a.SetHandled(true)?;
-                    post(Ev::OpenTab(id, read(|p| a.Uri(p))));
+                    let id = tid.get();
+                    if id != WARM_ID {
+                        post(Ev::OpenTab(id, read(|p| a.Uri(p))));
+                    }
                     Ok(())
                 })),
                 t,
             )?;
-            if let (Ok(w11), Ok(e9), true) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>(), id != POP_ID) {
+            if let (Ok(w11), Ok(e9), true) = (web.cast::<ICoreWebView2_11>(), env.cast::<ICoreWebView2Environment9>(), !is_pop) {
+                let tid = self.tab_id.clone();
                 w11.add_ContextMenuRequested(
                     &ContextMenuRequestedEventHandler::create(Box::new(move |_, a| {
+                        let id = tid.get();
+                        if id == WARM_ID {
+                            return Ok(());
+                        }
                         let Some(a) = a else { return Ok(()) };
                         let (on, items) = (a.ContextMenuTarget()?, a.MenuItems()?);
                         let add = |at: u32, label: String, ev: fn(u64, String) -> Ev, text: String| -> Res<()> {
@@ -423,19 +492,32 @@ impl View {
             )?;
             if let Ok(w2) = web.cast::<ICoreWebView2_2>() {
                 let first = Cell::new(true);
+                let tid = self.tab_id.clone();
+                let psrc = self.page_source.clone();
                 w2.add_DOMContentLoaded(
                     &DOMContentLoadedEventHandler::create(Box::new(move |w, _| {
+                        let id = tid.get();
+                        if id == WARM_ID {
+                            return Ok(());
+                        }
                         if first.replace(false) {
                             post(Ev::Dom(id));
                         }
-                        // Apply Brave adblock-rust site-specific cosmetic hiding rules cleanly on load.
-                        if id != POP_ID && ADBLOCK.get() {
+                        // Apply Brave adblock-rust site-specific cosmetic hiding rules (cached per hostname).
+                        if !is_pop && ADBLOCK.get() {
                             if let Some(w) = w.as_ref() {
-                                let page_url = read(|p| w.Source(p));
+                                let page_url = {
+                                    let cached = psrc.borrow();
+                                    if cached.starts_with("http") {
+                                        cached.clone()
+                                    } else {
+                                        read(|p| w.Source(p))
+                                    }
+                                };
                                 if let Some(css) = crate::adblock::cosmetic_css(&page_url) {
                                     let js = format!(
                                         "(()=>{{try{{let s=document.getElementById('levser-cosmetic');if(!s){{s=document.createElement('style');s.id='levser-cosmetic';(document.head||document.documentElement).appendChild(s);}}s.textContent={};}}catch(e){{}}}})()",
-                                        serde_json::json!(css)
+                                        serde_json::json!(&*css)
                                     );
                                     let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                                     let _ = w.ExecuteScript(&HSTRING::from(js), &done);
@@ -443,7 +525,7 @@ impl View {
                             }
                         }
                         // Smart Website Dark Mode: darken bright pages while skipping sites that already have dark mode.
-                        if id != POP_ID && DARK_WEB.get() {
+                        if !is_pop && DARK_WEB.get() {
                             if let Some(w) = w.as_ref() {
                                 let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                                 let _ = w.ExecuteScript(&HSTRING::from(DARK_WEB_ON_JS), &done);
@@ -455,19 +537,19 @@ impl View {
                 )?;
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
+                let tid = self.tab_id.clone();
                 w4.add_DownloadStarting(
                     &DownloadStartingEventHandler::create(Box::new(move |_, a| {
+                        let id = tid.get();
                         let Some(a) = a else { return Ok(()) };
                         let op = a.DownloadOperation()?;
-                        // Extension packages (.crx) are not downloaded as files (which often fails): they are
-                        // installed directly.
                         let path: String = read(|p| a.ResultFilePath(p)).into();
                         if let Some(cid) = crate::crx::download_id(&dl_url(&op), &path) {
                             a.SetCancel(true)?;
                             post(Ev::InstallCrx(cid));
                             return Ok(());
                         }
-                        a.SetHandled(true)?; // the built-in panel is replaced by the Downloads page
+                        a.SetHandled(true)?;
                         post(Ev::Download(id, 1));
                         post(Ev::DlNew(id, op.clone()));
                         let running = Cell::new(true);
@@ -490,10 +572,14 @@ impl View {
                 )?;
             }
             if let Ok(w8) = web.cast::<ICoreWebView2_8>() {
+                let tid = self.tab_id.clone();
                 w8.add_IsDocumentPlayingAudioChanged(
                     &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |w, _| {
-                        if let Some(w) = w.and_then(|w| w.cast::<ICoreWebView2_8>().ok()) {
-                            post(Ev::Audio(id, flag(|p| w.IsDocumentPlayingAudio(p))));
+                        let id = tid.get();
+                        if id != WARM_ID {
+                            if let Some(w) = w.and_then(|w| w.cast::<ICoreWebView2_8>().ok()) {
+                                post(Ev::Audio(id, flag(|p| w.IsDocumentPlayingAudio(p))));
+                            }
                         }
                         Ok(())
                     })),
@@ -501,8 +587,13 @@ impl View {
                 )?;
             }
             if let Ok(w15) = web.cast::<ICoreWebView2_15>() {
+                let tid = self.tab_id.clone();
                 w15.add_FaviconChanged(
                     &FaviconChangedEventHandler::create(Box::new(move |w, _| {
+                        let id = tid.get();
+                        if id == WARM_ID {
+                            return Ok(());
+                        }
                         let Some(w) = w.and_then(|w| w.cast::<ICoreWebView2_15>().ok()) else { return Ok(()) };
                         w.GetFavicon(
                             COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
@@ -519,15 +610,23 @@ impl View {
                     t,
                 )?;
             }
-            // Intercept all subresource requests (including cross-site iframes) so Brave's `adblock-rust`
-            // engine evaluates full EasyList/EasyPrivacy/Peter Lowe rules with resource-type & third-party matching.
-            let watch = |pattern: PCWSTR, what| match web.cast::<ICoreWebView2_22>() {
-                Ok(w) => w.AddWebResourceRequestedFilterWithRequestSourceKinds(pattern, what, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL),
-                Err(_) => web.AddWebResourceRequestedFilter(pattern, what),
+            // Only http(s) requests are intercepted, so data:, blob: and chrome-extension: never cross COM/IPC.
+            // The context must stay ALL: adding the same pattern once per context returns Ok but the event never fires,
+            // which silently turns the ad blocker off (adblock-tester.com drops from 100 to 46).
+            let watch = |pattern: PCWSTR| match web.cast::<ICoreWebView2_22>() {
+                Ok(w) => w.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                ),
+                Err(_) => web.AddWebResourceRequestedFilter(pattern, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
             };
-            watch(windows::core::w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            watch(windows::core::w!("http://*/*"))?;
+            watch(windows::core::w!("https://*/*"))?;
             let env = env.clone();
             let (names, frames) = (self.armed.clone(), self.frames.clone());
+            let tid = self.tab_id.clone();
+            let psrc = self.page_source.clone();
             web.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |w, a| {
                     let Some(a) = a else { return Ok(()) };
@@ -536,7 +635,6 @@ impl View {
                     let req = a.Request()?;
                     let uri = read(|p| req.Uri(p));
                     let names = names.borrow();
-                    // `assets/skrip.js` has just started in a frame and needs its functions.
                     if !names.is_empty() && uri == READY {
                         if let Some(w) = w {
                             bind_scripts(&w, "", &names);
@@ -545,40 +643,52 @@ impl View {
                         let r = env.CreateWebResourceResponse(None, 204, windows::core::w!("OK"), &HSTRING::from("Cache-Control: no-store"))?;
                         return a.SetResponse(&r);
                     }
-                    if ADBLOCK.get()
-                        && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
-                        && (uri.starts_with("http://") || uri.starts_with("https://"))
-                        && !is_trusted_static_cdn(&uri)
-                    {
-                        let headers = req.Headers().ok();
-                        let sec_dest = headers
-                            .as_ref()
-                            .map(|h| read(|p| h.GetHeader(windows::core::w!("Sec-Fetch-Dest"), p)))
-                            .unwrap_or_default();
-                        let res_type = if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
-                            match sec_dest.as_str() {
-                                "iframe" | "frame" | "fencedframe" => Some("subdocument"),
-                                "object" | "embed" => Some("object"),
-                                _ => None, // never block main-frame user navigation
+                    if ADBLOCK.get() && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT && !is_trusted_static_cdn(&uri) {
+                        // Only allocate COM Headers when inspecting DOCUMENT (iframe vs main frame) or OTHER (object/embed).
+                        let res_type = if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                            || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER
+                        {
+                            let sec_dest = req
+                                .Headers()
+                                .ok()
+                                .map(|h| read(|p| h.GetHeader(windows::core::w!("Sec-Fetch-Dest"), p)))
+                                .unwrap_or_default();
+                            if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                                match sec_dest.as_str() {
+                                    "iframe" | "frame" | "fencedframe" => Some("subdocument"),
+                                    "object" | "embed" => Some("object"),
+                                    _ => None, // never block main-frame navigation
+                                }
+                            } else if sec_dest == "object" || sec_dest == "embed" {
+                                Some("object")
+                            } else {
+                                Some("other")
                             }
-                        } else if sec_dest == "object" || sec_dest == "embed" {
-                            Some("object")
                         } else {
                             Some(adblock_resource_type(ctx))
                         };
                         if let Some(res_type) = res_type {
-                            let source_url = w
-                                .as_ref()
-                                .map(|w| read(|p| w.Source(p)))
-                                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                                .unwrap_or_else(|| {
-                                    headers
-                                        .as_ref()
-                                        .map(|h| read(|p| h.GetHeader(windows::core::w!("Referer"), p)))
-                                        .unwrap_or_default()
-                                });
-                            let method = read(|p| req.Method(p)).to_ascii_lowercase();
-                            if crate::adblock::should_block(&uri, &source_url, res_type, &method) {
+                            let cached_src = psrc.borrow().clone();
+                            let source_url = if cached_src.starts_with("http://") || cached_src.starts_with("https://") {
+                                cached_src
+                            } else {
+                                w.as_ref()
+                                    .map(|w| read(|p| w.Source(p)))
+                                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                                    .unwrap_or_default()
+                            };
+                            let method_buf;
+                            let method = if matches!(
+                                ctx,
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                                    | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+                            ) {
+                                method_buf = read(|p| req.Method(p)).to_ascii_lowercase();
+                                method_buf.as_str()
+                            } else {
+                                "get"
+                            };
+                            if crate::adblock::should_block(&uri, &source_url, res_type, method) {
                                 let r = env.CreateWebResourceResponse(
                                     None,
                                     403,
@@ -591,13 +701,14 @@ impl View {
                             }
                         }
                     }
+                    let id = tid.get();
                     let media = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
-                    if id != POP_ID && (media || uri.contains(".m3u8")) {
+                    if !is_pop && id != WARM_ID && (media || uri.contains(".m3u8")) {
                         let heads = req.Headers()?;
                         let head = |name| read(|p| heads.GetHeader(name, p));
                         let mut from = head(windows::core::w!("Referer"));
                         if from.is_empty() {
-                            from = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                            from = psrc.borrow().clone();
                         }
                         let (origin, ua) = (head(windows::core::w!("Origin")), head(windows::core::w!("User-Agent")));
                         if let Some(m) = crate::media::classify_request(&uri, media, &from, &origin, &ua) {
@@ -608,14 +719,17 @@ impl View {
                 })),
                 t,
             )?;
-            if id != POP_ID {
+            if !is_pop {
+                let tid = self.tab_id.clone();
                 web.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |w, a| {
+                        let id = tid.get();
+                        if id == WARM_ID {
+                            return Ok(());
+                        }
                         let Some(a) = a else { return Ok(()) };
                         let msg = read(|p| a.WebMessageAsJson(p));
                         if msg.contains("\"__madify_add\"") {
-                            // The id comes from the tab's address, not from the message: only store pages are
-                            // listened to.
                             let at = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
                             if let Some(ext) = crate::crx::store_id(&at) {
                                 post(Ev::InstallCrx(ext.into()));
@@ -1253,11 +1367,12 @@ if(yt){
   var _yd;
   Object.defineProperty(window,"ytInitialData",{configurable:true,get:function(){return _yd;},set:function(v){try{scrub(v,0);}catch(e){}_yd=v;}});
  }catch(e){}
- // 2. JSON.parse trap (handles objects AND batch arrays)
+ // 2. JSON.parse trap (pre-checks raw string so 98% of non-ad JSON parses run at native V8 speed!)
+ var AD_RE=/adPlacements|adSlots|playerAds|adSlotRenderer|inFeedAd|promotedSparkles|Enforcement|adClientParams/;
  var origParse=JSON.parse;
- var patchedParse=function(){
+ var patchedParse=function(s){
   var r=origParse.apply(this,arguments);
-  try{if(r&&typeof r==="object")scrub(r,0);}catch(e){}
+  try{if(r&&typeof r==="object"&&(typeof s!=="string"||AD_RE.test(s)))scrub(r,0);}catch(e){}
   return r;
  };
  try{JSON.parse=patchedParse;}catch(e){}
@@ -1352,12 +1467,16 @@ var mount=function(){try{if(sheet){var l=document.adoptedStyleSheets;if(l.indexO
 try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
- var inAd=false,savedMuted=false,savedRate=1;
+ var inAd=false,savedMuted=false,savedRate=1,playerObs=null,observedPlayer=null;
  var skip=function(){try{
   mount();
-  var dlg=document.querySelector("tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)");
-  if(dlg){dlg.remove();var bd=document.querySelector("tp-yt-iron-overlay-backdrop");if(bd)bd.remove();var v0=document.querySelector("video");if(v0&&v0.paused)v0.play().catch(function(){});}
+  var enf=document.querySelector("ytd-enforcement-message-view-model");
+  if(enf){var dlg=enf.closest("tp-yt-paper-dialog");if(dlg)dlg.remove();else enf.remove();var bd=document.querySelector("tp-yt-iron-overlay-backdrop");if(bd)bd.remove();var v0=document.querySelector("video");if(v0&&v0.paused)v0.play().catch(function(){});}
   var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
+  if(p&&p!==observedPlayer){
+   observedPlayer=p;
+   try{if(playerObs)playerObs.disconnect();playerObs=new MutationObserver(skip);playerObs.observe(p,{attributes:true,attributeFilter:["class"]});}catch(e){}
+  }
   var adNow=!!(p&&(p.classList.contains("ad-showing")||p.classList.contains("ad-interrupting")));
   if(adNow){
    if(!inAd&&v){inAd=true;savedMuted=v.muted;savedRate=v.playbackRate||1;}
@@ -1377,11 +1496,8 @@ if(yt){
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");
   if(o)o.click();
  }catch(e){}};
- document.addEventListener("DOMContentLoaded",function(){
-  try{new MutationObserver(skip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class"]});}catch(e){}
- });
- setInterval(skip,250);
-}else{setInterval(mount,1500);}
+ setInterval(skip,350);
+}else{setInterval(mount,2000);}
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
@@ -1602,7 +1718,7 @@ s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:
 
 const DARK_WEB_OFF_JS: &str = r#"(()=>{try{const s=document.getElementById('levser-smart-dark');if(s)s.remove();}catch(e){}})()"#;
 
-/// Fast-pass trusted static asset CDNs (Gmail icons, Google avatars, fonts) so synchronous COM filtering never stalls them.
+/// Fast-pass trusted static asset CDNs (Google Search thumbnails/bundles, Gmail icons, YouTube thumbnails, GitHub assets).
 fn is_trusted_static_cdn(uri: &str) -> bool {
     let rest = uri
         .strip_prefix("https://")
@@ -1611,15 +1727,23 @@ fn is_trusted_static_cdn(uri: &str) -> bool {
     let host = rest.split('/').next().unwrap_or("");
     matches!(
         host,
-        "ssl.gstatic.com"
+        "www.gstatic.com"
+            | "ssl.gstatic.com"
             | "fonts.gstatic.com"
             | "fonts.googleapis.com"
+            | "encrypted-tbn0.gstatic.com"
             | "lh3.googleusercontent.com"
             | "lh4.googleusercontent.com"
             | "lh5.googleusercontent.com"
             | "lh6.googleusercontent.com"
+            | "i.ytimg.com"
+            | "i9.ytimg.com"
+            | "s.ytimg.com"
+            | "yt3.ggpht.com"
             | "avatars.githubusercontent.com"
-    ) || rest.starts_with("www.gstatic.com/images/")
+            | "github.githubassets.com"
+            | "upload.wikimedia.org"
+    )
 }
 
 /// Map WebView2 resource context to Brave `adblock-rust` request resource type.

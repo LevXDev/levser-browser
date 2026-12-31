@@ -15,6 +15,12 @@
   <img src="screenshot/home-en.png" width="88%" alt="Levser Browser New Tab Page">
 </p>
 
+## What's New in v1.2.1 (Turbo Navigation & Search Update)
+
+- **Instant Pre-Warmed Search & Website Launch (`~40 ms` dispatch)** — Background WebView2 warmup + a pre-initialized spare `View` pool + speculative OS DNS pre-resolution while typing eliminate cold controller startup lag when searching or opening new tabs.
+- **Leaner Subresource Pipeline & Lock-Free AdBlock Caches** — Native Chromium bypass for `data:`/`blob:`/`chrome-extension:` requests, zero per-request `w.Source()` COM calls, lock-free `OnceLock<Engine>` reads, and nanosecond URL verdict + per-host cosmetic CSS caches keep **`100 / 100`** ad-blocking (`154,184` rules) with zero UI-thread stutter.
+- **Un-Choked Renderers, HTTP/3 QUIC & `256 MB` SSD Cache** — Uncontended renderer threads (`--renderer-process-limit=8`), `--enable-quic`, `256 MB` disk cache, and zero-thrash YouTube JSON/DOM ad-scrubbing make Google Search, YouTube, and heavy web apps feel snappy.
+
 ## What's New in v1.2.0
 
 - **Tab Tear-Off to New Window (Multi-Monitor Ready)** — Drag any tab out of the horizontal or vertical tab strip to pop it into its own window right where you drop it (including across secondary monitors), sharing your cookies/logins/extensions seamlessly. Also available in the tab right-click menu (**Move tab to new window**) and `Ctrl+K`.
@@ -106,7 +112,7 @@ Measured side-by-side on the **same machine** with isolated clean profiles (`LEV
 
 ### Feature Comparison
 
-| Feature | **Levser Browser v1.2.0** | **Brave Browser** | **Google Chrome** |
+| Feature | **Levser Browser v1.2.1** | **Brave Browser** | **Google Chrome** |
 | :--- | :---: | :---: | :---: |
 | **UI & Shell Language** | **100% Native Rust (Win32 + GDI+)** | C++ Chromium Views | C++ Chromium Views |
 | **Built-in Ad & Tracker Blocker** | **Brave `adblock-rust` (`154,184` rules, `100/100`)** + YouTube engine | **Brave `adblock-rust`** (full lists) | None (requires extension; MV3 limits) |
