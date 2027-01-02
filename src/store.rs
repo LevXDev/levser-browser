@@ -74,6 +74,12 @@ pub struct Settings {
     pub downloads: String,
     /// Smart dark mode for bright websites (automatically skips sites that already have dark mode).
     pub dark_web: bool,
+    /// Above the memory limit, drop the largest sleeping tabs too, until Levser is back under it.
+    pub ram_strict: bool,
+    /// Step aside while a game runs.
+    pub game_mode: bool,
+    /// Keep the text of pages the user reads, encrypted on this computer, to search in it. Off unless turned on.
+    pub recall: bool,
     /// Optional custom search engine URL template (e.g. `https://kagi.com/search?q=%s`).
     pub custom_engine: String,
 }
@@ -120,6 +126,9 @@ impl Default for Settings {
             no_autoplay: false,
             downloads: String::new(),
             dark_web: false,
+            ram_strict: false,
+            game_mode: true,
+            recall: false,
             custom_engine: String::new(),
         }
     }
@@ -162,7 +171,7 @@ pub struct Group {
     pub collapsed: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
@@ -291,6 +300,12 @@ pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
         let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
         Some(v)
     }
+}
+
+/// Where another program of the Lev family is installed.
+pub fn companion(name: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join(name).join(format!("{name}.exe"));
+    p.is_file().then_some(p)
 }
 
 pub fn now() -> u64 {

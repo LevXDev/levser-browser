@@ -2,6 +2,24 @@
 
 All notable changes to **Levser Browser** are documented in this file.
 
+## [1.3.0] - 2027-01-02
+
+### Added
+- Toolbar button "Download from a link": finds videos, sounds, and pictures on the page behind a pasted link. The media menu lists pictures too.
+- Desk Mode: named sets of windows with their tabs and places, kept across restarts.
+- RAM budget from the command palette (`ram 800`, `ram off`), an optional strict limit, and memory use per site.
+- Game Mode: sleeping tabs and lower process priority while a game runs.
+- Site bill: memory, data received, and blocked trackers of a site, copied as a picture.
+- Search in the pages you read, encrypted on the computer and off by default.
+- QR code that opens the current page on a phone, and shortcuts to other Lev programs in `Ctrl+K`.
+
+### Fixed
+- A menu opened from the command palette closed at once when a web page was open.
+
+### Known limits
+- Counting data for the site bill adds a small cost to every request (about 0.16 ms in a test with 600 small files).
+- Data of embedded pages from other sites may not be counted in full.
+
 ## [1.2.2] - 2026-12-31
 
 ### Added

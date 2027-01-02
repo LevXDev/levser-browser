@@ -2,8 +2,10 @@
 //! Levser Browser: a fast, ultra-low-RAM browser for Windows written in Rust with Brave's adblock-rust.
 mod adblock;
 mod app;
+mod bill;
 mod crx;
 mod engine;
+mod game;
 mod gfx;
 mod google;
 mod icon;
@@ -11,6 +13,7 @@ mod inspeksi;
 mod lang;
 mod media;
 mod palette;
+mod recall;
 mod scene;
 mod shell;
 mod store;
@@ -264,6 +267,9 @@ unsafe fn run(
     let _ = ShowWindow(hwnd, if big { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
     drain();
     SetTimer(Some(hwnd), 1, 5000, None);
+    if !private && !detached {
+        app::desk::resume(hwnd);
+    }
 
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).0 > 0 {
@@ -493,6 +499,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_TRANSLATE => dispatch(hwnd, Ev::TrMsg),
         app::WM_MEDIA => dispatch(hwnd, Ev::MediaMsg),
         app::WM_SUGGEST => dispatch(hwnd, Ev::SuggestMsg),
+        app::WM_RECALL => dispatch(hwnd, Ev::RecallMsg),
         app::WM_SYNC => dispatch(hwnd, Ev::SyncDone),
         app::WM_UPDATE => dispatch(hwnd, Ev::Update),
         WM_KEYDOWN => dispatch(hwnd, Ev::Key(wp.0 as u16)),
@@ -525,6 +532,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             5 => Ev::SideTick,
             6 => Ev::SuggestTick,
             7 => Ev::WarmTick,
+            8 => Ev::GrabTick,
             _ => Ev::Tick,
         }),
         WM_SETTINGCHANGE => dispatch(hwnd, Ev::Theme),
@@ -873,6 +881,29 @@ pub fn set_clip(owner: HWND, text: &str) -> bool {
             GlobalFree(g);
         }
         let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Put a picture on the clipboard.
+pub fn set_clip_image(owner: HWND, pic: &gfx::Surface) -> bool {
+    unsafe {
+        let screen = GetDC(None);
+        let (dc, bmp) = (CreateCompatibleDC(Some(screen)), CreateCompatibleBitmap(screen, pic.w, pic.h));
+        ReleaseDC(None, screen);
+        let old = SelectObject(dc, bmp.into());
+        pic.copy_to(dc, 0, 0);
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let mut ok = false;
+        if OpenClipboard(Some(owner)).is_ok() {
+            // Once this succeeds, the bitmap belongs to Windows.
+            ok = EmptyClipboard().is_ok() && SetClipboardData(2 /* CF_BITMAP */, Some(HANDLE(bmp.0))).is_ok();
+            let _ = CloseClipboard();
+        }
+        if !ok {
+            let _ = DeleteObject(bmp.into());
+        }
         ok
     }
 }

@@ -25,6 +25,8 @@ thread_local! {
     static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), false)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+    /// Bytes of memory per main frame; see `ask_site_memory`.
+    static SITE_MEM: std::cell::RefCell<std::collections::HashMap<u32, u64>> = std::cell::RefCell::new(Default::default());
 }
 
 pub fn set_translate_cfg(lang: &str, quick: bool) {
@@ -300,6 +302,47 @@ impl View {
         v.scheme();
         v.paper(LOOK.get().1);
         Ok(v)
+    }
+
+    /// Count the data this page receives. The engine is told not to keep any of it for us.
+    fn count_bytes(&self) {
+        let Ok(sub) = (unsafe { self.web.GetDevToolsProtocolEventReceiver(windows::core::w!("Network.loadingFinished")) }) else { return };
+        let psrc = self.page_source.clone();
+        let got = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, a| {
+            let Some(a) = a else { return Ok(()) };
+            #[derive(serde::Deserialize)]
+            struct Done {
+                #[serde(rename = "encodedDataLength")]
+                size: f64,
+            }
+            if let Ok(d) = serde_json::from_str::<Done>(&read(|p| unsafe { a.ParameterObjectAsJson(p) })) {
+                crate::bill::received(&psrc.borrow(), d.size.max(0.0) as u64);
+            }
+            Ok(())
+        }));
+        let _ = unsafe { sub.add_DevToolsProtocolEventReceived(&got, &mut 0) };
+        devtools(&self.web, "", "Network.enable", serde_json::json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0 }), |_| ());
+    }
+
+    /// Memory used by this page at the last measurement, 0 when unknown.
+    pub fn memory_used(&self) -> u64 {
+        let mut id = 0;
+        match self.web.cast::<ICoreWebView2_20>().map(|w| unsafe { w.FrameId(&mut id) }) {
+            Ok(Ok(())) => SITE_MEM.with_borrow(|m| m.get(&id).copied().unwrap_or(0)),
+            _ => 0,
+        }
+    }
+
+    /// Ask for the text of the page; the answer is `Ev::PageText`.
+    pub fn ask_text(&self, id: u64) {
+        // Not ExecuteScript, for the same reason as in `ask_readable`.
+        let ask = serde_json::json!({ "expression": crate::recall::JS, "returnByValue": true });
+        devtools(&self.web, "", "Runtime.evaluate", ask, move |r| {
+            let v = r.map(|r| r["result"]["value"].clone()).unwrap_or_default();
+            if let (Some(u), Some(t)) = (v["u"].as_str(), v["t"].as_str()) {
+                post(Ev::PageText(id, u.into(), t.into()));
+            }
+        });
     }
 
     /// Bind a pre-warmed spare `View` to a real tab right before navigating.
@@ -697,6 +740,7 @@ impl View {
                                 )?;
                                 a.SetResponse(&r)?;
                                 BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
+                                crate::bill::blocked(&source_url);
                                 return Ok(());
                             }
                         }
@@ -720,6 +764,7 @@ impl View {
                 t,
             )?;
             if !is_pop {
+                self.count_bytes();
                 let tid = self.tab_id.clone();
                 web.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |w, a| {
@@ -1676,9 +1721,12 @@ fn private_bytes(pid: u32) -> Option<u64> {
     }
 }
 
-/// Process names and their private memory (the same number as the Memory column in Task Manager).
-pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
-    let mut out = vec![("Aplikasi Levser (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
+/// Name of the processes that run web pages.
+pub const PAGES: &str = "Mesin web: halaman";
+
+/// Every process of the web engine: its number and what it does.
+pub fn process_list(env: Option<&Env>) -> Vec<(u32, &'static str)> {
+    let mut out = Vec::new();
     let Some(list) = env
         .and_then(|e| e.cast::<ICoreWebView2Environment8>().ok())
         .and_then(|e| unsafe { e.GetProcessInfos().ok() })
@@ -1694,17 +1742,72 @@ pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
         let _ = unsafe { p.Kind(&mut kind) };
         let name = match kind {
             COREWEBVIEW2_PROCESS_KIND_BROWSER => "Mesin web: induk",
-            COREWEBVIEW2_PROCESS_KIND_RENDERER => "Mesin web: halaman",
+            COREWEBVIEW2_PROCESS_KIND_RENDERER => PAGES,
             COREWEBVIEW2_PROCESS_KIND_GPU => "Mesin web: grafis (GPU)",
             COREWEBVIEW2_PROCESS_KIND_UTILITY => "Mesin web: jaringan/audio/penyimpanan",
             _ => "Mesin web: lainnya",
         };
-        if let Some(b) = private_bytes(pid as u32) {
-            out.push((name.to_string(), b));
-        }
+        out.push((pid as u32, name));
     }
+    out
+}
+
+/// Process names and their private memory (the same number as the Memory column in Task Manager).
+pub fn memory_report(env: Option<&Env>) -> Vec<(String, u64)> {
+    let mut out = vec![("Aplikasi Levser (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))];
+    out.extend(process_list(env).into_iter().filter_map(|(pid, name)| Some((name.to_string(), private_bytes(pid)?))));
     out[1..].sort_by_key(|x| std::cmp::Reverse(x.1));
     out
+}
+
+/// Measure the memory of each tab. The result is in `SITE_MEM`, by main frame; `Ev::SiteMem` tells when.
+pub fn ask_site_memory(env: Option<&Env>) {
+    let Some(e) = env.and_then(|e| e.cast::<ICoreWebView2Environment13>().ok()) else { return };
+    let done = GetProcessExtendedInfosCompletedHandler::create(Box::new(|_, list| {
+        let Some(list) = list else { return Ok(()) };
+        let mut n = 0;
+        let mut procs = Vec::new();
+        unsafe {
+            list.Count(&mut n)?;
+            for i in 0..n {
+                let Ok(p) = list.GetValueAtIndex(i) else { continue };
+                let mut pid = 0;
+                p.ProcessInfo()?.ProcessId(&mut pid)?;
+                let mut roots = Vec::new();
+                if let Ok(it) = p.AssociatedFrameInfos().and_then(|f| f.GetIterator()) {
+                    while flag(|b| it.HasCurrent(b)) {
+                        if let Some(r) = it.GetCurrent().ok().and_then(|f| root_frame(f)) {
+                            roots.push(r);
+                        }
+                        if !flag(|b| it.MoveNext(b)) {
+                            break;
+                        }
+                    }
+                }
+                if !roots.is_empty() {
+                    procs.push((private_bytes(pid as u32).unwrap_or(0), roots));
+                }
+            }
+        }
+        SITE_MEM.set(crate::bill::split(&procs));
+        post(Ev::SiteMem);
+        Ok(())
+    }));
+    let _ = unsafe { e.GetProcessExtendedInfos(&done) };
+}
+
+/// The main frame of the page that this frame is part of.
+fn root_frame(f: ICoreWebView2FrameInfo) -> Option<u32> {
+    let mut f: ICoreWebView2FrameInfo2 = f.cast().ok()?;
+    for _ in 0..32 {
+        match unsafe { f.ParentFrameInfo() }.ok().and_then(|p| p.cast().ok()) {
+            Some(p) => f = p,
+            None => break,
+        }
+    }
+    let mut id = 0;
+    unsafe { f.FrameId(&mut id) }.ok()?;
+    Some(id)
 }
 
 /// Smart Website Dark Mode: detects already-dark pages (luminance, color-scheme, dark classes) and leaves them alone.

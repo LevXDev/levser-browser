@@ -566,3 +566,60 @@ Gagal memeriksa pembaruan|Could not check for updates|No se pudo buscar actualiz
 Pembaruan Levser|Levser Updates|Actualizaciones de Levser|Levser 更新|تحديثات Levser|Cập nhật Levser
 Periksa dan pasang rilis terbaru langsung dari GitHub|Check and install the latest release directly from GitHub|Comprueba e instala la última versión desde GitHub|直接从 GitHub 检查并安装最新版本|تحقق من أحدث إصدار وثبته مباشرة من GitHub|Kiểm tra và cài đặt bản phát hành mới nhất từ GitHub
 Pasang v{}|Update to v{}|Instalar v{}|更新至 v{}|تحديث إلى v{}|Cập nhật v{}
+Yang pernah dibaca|What you read|Lo que has leído|读过的内容|ما قرأته|Đã từng đọc
+Cari di yang pernah dibaca|Search in what you read|Buscar en lo que has leído|在读过的内容中搜索|ابحث فيما قرأته|Tìm trong những gì đã đọc
+Cukup tulis kalimat yang kamu ingat|Just write a sentence you remember|Escribe una frase que recuerdes|写下你记得的一句话即可|اكتب جملة تتذكرها|Chỉ cần viết một câu bạn nhớ
+Tulis kalimat yang kamu ingat|Write a sentence you remember|Escribe una frase que recuerdes|写下你记得的一句话|اكتب جملة تتذكرها|Viết một câu bạn nhớ
+Cari|Search|Buscar|搜索|بحث|Tìm
+Mencari “{}”…|Searching for “{}”…|Buscando «{}»…|正在搜索“{}”…|جارٍ البحث عن “{}”…|Đang tìm “{}”…
+{} halaman cocok dengan “{}”|{} pages match “{}”|{} páginas coinciden con «{}»|{} 个页面与“{}”匹配|{} صفحات تطابق “{}”|{} trang khớp với “{}”
+Tidak ada yang cocok. Coba kata lain dari halaman itu.|Nothing matches. Try other words from that page.|Nada coincide. Prueba con otras palabras de esa página.|没有匹配的内容。请尝试该页面中的其他词语。|لا يوجد تطابق. جرّب كلمات أخرى من تلك الصفحة.|Không có kết quả. Hãy thử từ khác trong trang đó.
+Ingat isi halaman yang dibaca|Remember the pages you read|Recordar las páginas que lees|记住读过的页面内容|تذكّر محتوى الصفحات التي تقرؤها|Ghi nhớ nội dung trang đã đọc
+Terenkripsi di komputer ini saja. Jendela privat dan Tab Bara tidak pernah dicatat|Encrypted, on this computer only. Private windows and Ghost tabs are never recorded|Cifrado y solo en este equipo. Las ventanas privadas y pestañas fantasma nunca se registran|加密并仅保存在本机。隐私窗口和临时标签页从不记录|مشفّر وعلى هذا الحاسوب فقط. لا تُسجَّل النوافذ الخاصة ولا التبويبات المؤقتة|Được mã hóa, chỉ trên máy này. Cửa sổ riêng tư và tab tự hủy không bao giờ được ghi
+Levser bisa mengingat isi halaman yang kamu baca, supaya kamu bisa mencarinya lewat kalimat yang kamu ingat. Isinya terenkripsi di komputer ini saja. Jendela privat, Tab Bara, dan halaman dengan kolom password tidak pernah dicatat. Nyalakan?|Levser can remember the text of the pages you read, so that you can find them by a sentence you remember. It stays encrypted on this computer. Private windows, Ghost tabs, and pages with a password field are never recorded. Turn it on?|Levser puede recordar el texto de las páginas que lees para que las encuentres con una frase que recuerdes. Se guarda cifrado en este equipo. Las ventanas privadas, las pestañas fantasma y las páginas con campo de contraseña nunca se registran. ¿Activarlo?|Levser 可以记住你读过的页面文字，让你凭记得的一句话找到它们。内容加密后仅保存在本机。隐私窗口、临时标签页和带密码框的页面从不记录。要开启吗？|يستطيع Levser أن يتذكر نص الصفحات التي تقرؤها لتجدها بجملة تتذكرها. يبقى النص مشفّرًا على هذا الحاسوب. لا تُسجَّل النوافذ الخاصة ولا التبويبات المؤقتة ولا الصفحات التي فيها خانة كلمة مرور. هل تريد تشغيله؟|Levser có thể ghi nhớ nội dung các trang bạn đọc để bạn tìm lại bằng một câu còn nhớ. Nội dung được mã hóa và chỉ nằm trên máy này. Cửa sổ riêng tư, tab tự hủy và trang có ô mật khẩu không bao giờ được ghi. Bật chứ?
+Mulai sekarang Levser mengingat isi halaman yang kamu baca. Cari lagi lewat Ctrl+K kapan saja.|From now on, Levser remembers the pages you read. Search them with Ctrl+K at any time.|A partir de ahora, Levser recuerda las páginas que lees. Búscalas con Ctrl+K cuando quieras.|从现在起，Levser 会记住你读过的页面。随时按 Ctrl+K 搜索。|من الآن يتذكر Levser الصفحات التي تقرؤها. ابحث فيها في أي وقت عبر Ctrl+K.|Từ giờ Levser ghi nhớ các trang bạn đọc. Tìm lại bất cứ lúc nào bằng Ctrl+K.
+Hapus juga isi halaman yang sudah diingat?|Also delete the pages remembered so far?|¿Eliminar también las páginas recordadas hasta ahora?|是否同时删除已记住的页面内容？|هل تريد أيضًا حذف الصفحات المحفوظة حتى الآن؟|Xóa luôn các trang đã ghi nhớ?
+Jendela privat tidak menyimpan apa pun, jadi fitur ini tidak tersedia di sini.|Private windows store nothing, so this feature is not available here.|Las ventanas privadas no guardan nada, así que esta función no está disponible aquí.|隐私窗口不保存任何内容，因此此功能在这里不可用。|النوافذ الخاصة لا تحفظ شيئًا، لذلك هذه الميزة غير متاحة هنا.|Cửa sổ riêng tư không lưu gì, nên tính năng này không dùng được ở đây.
+Mode Meja|Desk Mode|Modo Escritorio|桌面模式|وضع المكتب|Chế độ Bàn làm việc
+Simpan semua jendela dan tempatnya, lalu kembali ke sana kapan saja|Save all windows with their places, and return to them at any time|Guarda todas las ventanas con su posición y vuelve a ellas cuando quieras|保存所有窗口及其位置，随时恢复|احفظ كل النوافذ وأماكنها وارجع إليها في أي وقت|Lưu mọi cửa sổ cùng vị trí, quay lại bất cứ lúc nào
+Sedang terbuka: {}|Open now: {}|Abierto ahora: {}|当前打开：{}|المفتوح الآن: {}|Đang mở: {}
+Belum ada meja|No desks yet|Aún no hay escritorios|还没有桌面|لا توجد مكاتب بعد|Chưa có bàn nào
+Simpan jendela sebagai meja|Save the windows as a desk|Guardar las ventanas como escritorio|将窗口保存为桌面|احفظ النوافذ كمكتب|Lưu các cửa sổ thành bàn
+Simpan jendela sebagai meja…|Save the windows as a desk…|Guardar las ventanas como escritorio…|将窗口保存为桌面…|احفظ النوافذ كمكتب…|Lưu các cửa sổ thành bàn…
+Nama meja, misalnya Kerja atau Game|Name of the desk, for example Work or Gaming|Nombre del escritorio, por ejemplo Trabajo o Juegos|桌面名称，例如“工作”或“游戏”|اسم المكتب، مثل العمل أو الألعاب|Tên bàn, ví dụ Công việc hoặc Chơi game
+Hapus meja…|Delete a desk…|Eliminar un escritorio…|删除桌面…|حذف مكتب…|Xóa bàn…
+Hapus meja {}? Jendela yang terbuka sekarang tetap ada.|Delete the desk {}? The windows that are open now stay.|¿Eliminar el escritorio {}? Las ventanas abiertas ahora se quedan.|删除桌面 {}？当前打开的窗口会保留。|حذف المكتب {}؟ النوافذ المفتوحة الآن تبقى.|Xóa bàn {}? Các cửa sổ đang mở vẫn giữ nguyên.
+Hapus meja {} beserta daftar tabnya? Tindakan ini tidak bisa dibatalkan.|Delete the desk {} with its list of tabs? This cannot be undone.|¿Eliminar el escritorio {} con su lista de pestañas? No se puede deshacer.|删除桌面 {} 及其标签页列表？此操作无法撤销。|حذف المكتب {} مع قائمة علاماته؟ لا يمكن التراجع عن ذلك.|Xóa bàn {} cùng danh sách tab? Không thể hoàn tác.
+Meja sebelumnya|Before|Antes|之前|السابق|Trước đó
+Masih ada unduhan yang berjalan. Tunggu sampai selesai, lalu ganti meja.|A download is still running. Wait until it finishes, then switch desks.|Aún hay una descarga en curso. Espera a que termine y cambia de escritorio.|仍有下载正在进行。请等待完成后再切换桌面。|ما زال هناك تنزيل جارٍ. انتظر حتى ينتهي ثم بدّل المكتب.|Vẫn còn tệp đang tải. Hãy đợi xong rồi đổi bàn.
+Mode Game|Game Mode|Modo Juego|游戏模式|وضع اللعب|Chế độ Game
+Sedang aktif untuk {}|Active now for {}|Activo ahora para {}|当前已为 {} 启用|مفعّل الآن من أجل {}|Đang bật cho {}
+Saat game berjalan, tab ditidurkan dan prosesor diutamakan untuk game|While a game runs, tabs sleep and the game gets the processor first|Mientras hay un juego abierto, las pestañas duermen y el juego usa primero el procesador|游戏运行时，标签页休眠，处理器优先给游戏|أثناء اللعب تنام علامات التبويب وتكون الأولوية في المعالج للعبة|Khi chơi game, tab ngủ và game được ưu tiên bộ xử lý
+Jaga batas dengan ketat|Keep strictly to the limit|Respetar el límite estrictamente|严格遵守限制|التزم بالحد بصرامة|Giữ đúng giới hạn
+Tab tidur yang paling besar dilepas dulu. Isian formulirnya hilang|The largest sleeping tab is dropped first. What you typed in its forms is lost|Se descarga primero la pestaña dormida más grande. Se pierde lo escrito en sus formularios|优先卸载占用最大的休眠标签页，其表单内容会丢失|تُفرَّغ أكبر علامة نائمة أولًا، ويضيع ما كتبته في نماذجها|Tab ngủ lớn nhất được gỡ trước. Nội dung đã nhập trong biểu mẫu sẽ mất
+Batas memori: {} MB|Memory limit: {} MB|Límite de memoria: {} MB|内存限制：{} MB|حد الذاكرة: {} MB|Giới hạn bộ nhớ: {} MB
+Batas memori: mati|Memory limit: off|Límite de memoria: desactivado|内存限制：关闭|حد الذاكرة: متوقف|Giới hạn bộ nhớ: tắt
+Tab yang paling besar ditidurkan, lalu dilepas, sampai pas|The largest tabs sleep and are then dropped until it fits|Las pestañas más grandes se duermen y se descargan hasta que quepa|最大的标签页会休眠并卸载，直到符合限制|تنام أكبر العلامات ثم تُفرَّغ حتى يتحقق الحد|Tab lớn nhất ngủ rồi được gỡ cho đến khi vừa
+Halaman lain dan cadangan|Other pages and spares|Otras páginas y reservas|其他页面与备用进程|صفحات أخرى واحتياطية|Trang khác và dự phòng
+Tagihan situs|Site bill|Factura del sitio|网站账单|فاتورة الموقع|Hóa đơn trang web
+Memori dipakai|Memory used|Memoria usada|已用内存|الذاكرة المستعملة|Bộ nhớ đã dùng
+Data diterima|Data received|Datos recibidos|接收的数据|البيانات المستلمة|Dữ liệu đã nhận
+Pelacak diblokir|Trackers blocked|Rastreadores bloqueados|已拦截跟踪器|متعقبات محظورة|Trình theo dõi bị chặn
+sejak Levser dibuka|since Levser was opened|desde que se abrió Levser|自 Levser 打开以来|منذ فتح Levser|từ khi mở Levser
+Salin sebagai gambar|Copy as a picture|Copiar como imagen|复制为图片|انسخ كصورة|Sao chép dạng ảnh
+Tersalin|Copied|Copiado|已复制|تم النسخ|Đã sao chép
+Kirim halaman ke HP|Send page to phone|Enviar página al móvil|发送页面到手机|أرسل الصفحة إلى الهاتف|Gửi trang sang điện thoại
+Buka kamera HP, lalu arahkan ke kode ini. Alamatnya tidak dikirim ke server mana pun.|Open the camera on your phone and point it at this code. The address is not sent to any server.|Abre la cámara del móvil y apunta a este código. La dirección no se envía a ningún servidor.|打开手机相机并对准此二维码。网址不会发送到任何服务器。|افتح كاميرا الهاتف ووجّهها نحو هذا الرمز. لا يُرسَل العنوان إلى أي خادم.|Mở camera điện thoại và hướng vào mã này. Địa chỉ không được gửi tới máy chủ nào.
+Alamat halaman ini terlalu panjang untuk dijadikan kode.|The address of this page is too long for a code.|La dirección de esta página es demasiado larga para un código.|此页面的网址太长，无法生成二维码。|عنوان هذه الصفحة أطول من أن يتحول إلى رمز.|Địa chỉ trang này quá dài để tạo mã.
+{} tidak bisa dibuka.|{} could not be opened.|No se pudo abrir {}.|无法打开 {}。|تعذّر فتح {}.|Không mở được {}.
+belum terpasang, buka halaman unduhannya|not installed, open its download page|no instalado, abrir su página de descarga|未安装，打开下载页面|غير مثبّت، افتح صفحة تنزيله|chưa cài đặt, mở trang tải xuống
+Pakai PC ini dari jauh|Use this PC from afar|Usa este PC a distancia|远程使用这台电脑|استعمل هذا الحاسوب عن بُعد|Dùng máy tính này từ xa
+Layar iPhone di PC ini|iPhone screen on this PC|Pantalla del iPhone en este PC|在这台电脑上显示 iPhone 屏幕|شاشة iPhone على هذا الحاسوب|Màn hình iPhone trên máy này
+Layar Android di PC ini|Android screen on this PC|Pantalla de Android en este PC|在这台电脑上显示 Android 屏幕|شاشة Android على هذا الحاسوب|Màn hình Android trên máy này
+Pengunduh video dan berkas|Video and file downloader|Descargador de vídeos y archivos|视频和文件下载器|منزّل الفيديو والملفات|Trình tải video và tệp
+Pemutar media|Media player|Reproductor multimedia|媒体播放器|مشغّل الوسائط|Trình phát đa phương tiện
+WhatsApp yang ringan|A lightweight WhatsApp|Un WhatsApp ligero|轻量版 WhatsApp|واتساب خفيف|WhatsApp nhẹ
+Unduh dari tautan|Download from a link|Descargar desde un enlace|从链接下载|تنزيل من رابط|Tải từ liên kết
+Tempel tautan video atau gambar|Paste a link to a video or picture|Pega un enlace a un vídeo o una imagen|粘贴视频或图片的链接|الصق رابط فيديو أو صورة|Dán liên kết video hoặc hình ảnh
+Unduh|Download|Descargar|下载|تنزيل|Tải xuống
+Itu bukan tautan yang lengkap. Salin alamat video atau gambarnya, lalu tempel di sini.|That is not a complete link. Copy the address of the video or picture and paste it here.|Ese no es un enlace completo. Copia la dirección del vídeo o la imagen y pégala aquí.|这不是完整的链接。请复制视频或图片的地址并粘贴到这里。|هذا ليس رابطًا كاملًا. انسخ عنوان الفيديو أو الصورة والصقه هنا.|Đó không phải liên kết đầy đủ. Hãy sao chép địa chỉ video hoặc hình ảnh rồi dán vào đây.

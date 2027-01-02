@@ -1,6 +1,10 @@
 //! Everything visible: toolbar, start page, settings, lists, menus, and dialogs. There are no native Windows
 //! widgets here except the address box.
 use super::*;
+use sheet::Sheet;
+
+#[path = "sheet.rs"]
+mod sheet;
 
 /// `group` marker on the Rename popup that means "create a new profile" instead of renaming a group.
 const PROFILE_NEW: u8 = 255;
@@ -11,7 +15,20 @@ pub(super) const AWAKE_MAX: usize = 100;
 pub(super) const FOLDER_NAME: u8 = 253;
 pub(super) const MARK_NAME: u8 = 251;
 pub(super) const CUSTOM_ENGINE: u8 = 250;
+pub(super) const DESK_NEW: u8 = 249;
+pub(super) const READ_FIND: u8 = 248;
+pub(super) const GRAB_LINK: u8 = 247;
 const PALETTE_MAX: usize = 8;
+/// Other programs of the Lev family: name, repository, what it does, and whether it is worth mentioning when it is
+/// not installed.
+pub(super) const FAMILY: [(&str, &str, &str, bool); 6] = [
+    ("LevPCTR", "levpctr", "Pakai PC ini dari jauh", true),
+    ("LevserCast", "levser-cast", "Layar iPhone di PC ini", true),
+    ("LevroidCast", "levroid-cast", "Layar Android di PC ini", false),
+    ("LevDown", "levdown", "Pengunduh video dan berkas", false),
+    ("LevPlay", "levplay", "Pemutar media", false),
+    ("LevWhatsapp", "levwhatsapp", "WhatsApp yang ringan", false),
+];
 /// This much of a folder shows in its menu; the rest is on the Bookmarks page.
 const FOLDER_SHOW: usize = 14;
 
@@ -66,10 +83,10 @@ pub(super) const ENGINE: u8 = 5;
 const TOGGLE: u8 = 6;
 const BUTTON: u8 = 7;
 /// Toolbar buttons that can be hidden: icon and name. `Settings::tools` depends on this order, so do not change it.
-pub(super) const TOOLS: [(&str, &str); 12] = [
+pub(super) const TOOLS: [(&str, &str); 13] = [
     ("\u{E72A}", "Maju"), ("\u{E72C}", "Muat ulang"), ("\u{E80F}", "Home page"), ("\u{F2B7}", "Terjemahkan halaman"), ("\u{E734}", "Simpan bookmark"),
     ("\u{EC4A}", "Pemakaian memori"), ("\u{EA86}", "Ekstensi"), ("\u{E81C}", "Riwayat"), ("\u{E8A4}", "Halaman bookmark"), ("\u{E896}", "Unduhan"),
-    ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"),
+    ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"), ("\u{EBD3}", "Unduh dari tautan"),
 ];
 /// Parts of the start page that can be hidden. `Settings::home` depends on this order, so do not change it.
 const HOMES: [(&str, &str); 5] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Sapaan dan tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah")];
@@ -90,6 +107,8 @@ pub(super) const MARKS: usize = 8;
 const LOADS: usize = 9;
 /// Shown unless its bit is set, so that it also appears for people who chose their buttons earlier.
 const MEDIA: usize = 11;
+/// Same as `MEDIA`.
+pub(super) const GRAB: usize = 12;
 /// Special number for restoring the default choices.
 pub(super) const LINK: usize = 10;
 pub(super) const TOOL_RESET: u8 = 99;
@@ -139,6 +158,8 @@ enum Kind {
         all: Vec<crate::palette::PaletteEntry>,
         shown: Vec<crate::palette::PaletteEntry>,
     },
+    /// A card about the current page; see `sheet`.
+    Sheet(Sheet),
 }
 
 pub struct Pop {
@@ -185,8 +206,8 @@ impl App {
 
     // ---- animation ----
 
-    fn toggles(&self) -> [bool; 14] {
-        [self.set.adblock, self.set.bookmark_bar, self.set.restore, self.set.live_wall, self.set.updates, self.set.side_tabs, self.set.ram_cache, self.set.drive_sync, self.set.bar_home, self.set.side_slim, self.set.compact, self.set.mark_icons, self.set.no_autoplay, self.set.dark_web]
+    fn toggles(&self) -> [bool; 17] {
+        [self.set.adblock, self.set.bookmark_bar, self.set.restore, self.set.live_wall, self.set.updates, self.set.side_tabs, self.set.ram_cache, self.set.drive_sync, self.set.bar_home, self.set.side_slim, self.set.compact, self.set.mark_icons, self.set.no_autoplay, self.set.dark_web, self.set.ram_strict, self.set.game_mode, self.set.recall]
     }
 
     pub(super) fn moving(&self) -> bool {
@@ -234,7 +255,7 @@ impl App {
 
     /// Whether this toolbar button was chosen to be visible.
     pub(super) fn tool(&self, i: usize) -> bool {
-        (self.set.tools & 1 << i != 0) != (i == MEDIA)
+        (self.set.tools & 1 << i != 0) != matches!(i, MEDIA | GRAB)
     }
     /// Whether this part of the start page was chosen to be visible.
     fn part(&self, i: usize) -> bool {
@@ -242,7 +263,7 @@ impl App {
     }
     /// Additional buttons on the right. In narrow windows the address matters more.
     fn extra_tools(&self, w: i32) -> Vec<usize> {
-        [LINK, HISTORY, MARKS, LOADS].into_iter().filter(|i| w >= self.s(760) && self.tool(*i)).collect()
+        [GRAB, LINK, HISTORY, MARKS, LOADS].into_iter().filter(|i| w >= self.s(if *i == GRAB { 560 } else { 760 }) && self.tool(*i)).collect()
     }
     /// Width of the toolbar's right end: Brave Shields button, RAM pill, extra tools, and hamburger menu.
     fn tail_w(&self, w: i32) -> i32 {
@@ -909,6 +930,7 @@ impl App {
                     Page::Memory => "\u{E950}",
                     Page::Downloads => "\u{E896}",
                     Page::Extensions => "\u{EA86}",
+                    Page::Recall => "\u{E82D}",
                     _ => "",
                 };
                 if g.is_empty() {
@@ -1322,6 +1344,16 @@ impl App {
                 y += rh;
                 self.button_row(&c, row(y), "Padamkan", "Tidurkan semua tab lain sekarang, tanpa menutupnya", "Padamkan", 5, true);
                 y += rh;
+                if desk::owner() {
+                    let cur = desk::current(&self.dir);
+                    let sub = if cur.is_empty() { tr("Simpan semua jendela dan tempatnya, lalu kembali ke sana kapan saja").to_string() } else { trf("Sedang terbuka: {}", &[&cur]) };
+                    self.button_row(&c, row(y), "Mode Meja", &sub, "Atur", 16, true);
+                    y += rh;
+                }
+                let game = crate::game::name();
+                let sub = if self.gaming && !game.is_empty() { trf("Sedang aktif untuk {}", &[&game]) } else { tr("Saat game berjalan, tab ditidurkan dan prosesor diutamakan untuk game").to_string() };
+                self.toggle_row(&c, row(y), "Mode Game", &sub, 15);
+                y += rh;
             }
             2 => {
                 let total = self.mem_total();
@@ -1341,6 +1373,10 @@ impl App {
                 y = card.bottom + gap;
                 self.limit_row(&c, row(y));
                 y += rh;
+                if self.set.mem_limit > 0 {
+                    self.toggle_row(&c, row(y), "Jaga batas dengan ketat", "Tab tidur yang paling besar dilepas dulu. Isian formulirnya hilang", 14);
+                    y += rh;
+                }
                 let labels = ["15 dtk", "30 dtk", "1 mnt", "5 mnt"];
                 let l = self.probe(&c, right, &labels);
                 self.row_card(&c, row(y), "Tidurkan tab", "Kecuali yang bersuara atau mengunduh", l, 0.0);
@@ -1376,6 +1412,12 @@ impl App {
                 y += rh;
                 self.toggle_row(&c, row(y), "Tahan video otomatis", "Video dan suara menunggu sampai kamu mengeklik halamannya", 12);
                 y += rh;
+                self.toggle_row(&c, row(y), "Ingat isi halaman yang dibaca", "Terenkripsi di komputer ini saja. Jendela privat dan Tab Bara tidak pernah dicatat", 16);
+                y += rh;
+                if self.set.recall && !self.private {
+                    self.button_row(&c, row(y), "Cari di yang pernah dibaca", "Cukup tulis kalimat yang kamu ingat", "Cari", 17, false);
+                    y += rh;
+                }
                 self.button_row(&c, row(y), "Riwayat", &trf("{} halaman tersimpan di komputer ini", &[&self.history.len()]), "Hapus riwayat", 0, false);
                 y += rh;
                 self.button_row(&c, row(y), "Cookie, cache, dan data situs", "Kamu akan keluar dari semua akun di Levser", "Hapus data", 1, false);
@@ -1758,8 +1800,13 @@ impl App {
     }
 
     pub(super) fn limit_row(&mut self, c: &Canvas, r: RECT) {
-        let sel = LIMITS.iter().position(|v| *v == self.set.mem_limit).unwrap_or(2);
-        self.pick_row(c, r, "Batas memori", "Lewat batas, tab lain langsung ditidurkan", &["Mati", "500 MB", "800 MB", "1.5 GB"], sel, LIMIT);
+        let own = format!("{} MB", self.set.mem_limit);
+        let mut labels = vec!["Mati", "500 MB", "800 MB", "1.5 GB"];
+        let sel = LIMITS.iter().position(|v| *v == self.set.mem_limit).unwrap_or(LIMITS.len());
+        if sel == LIMITS.len() {
+            labels.push(&own); // typed in the command palette
+        }
+        self.pick_row(c, r, "Batas memori", "Lewat batas, tab lain langsung ditidurkan", &labels, sel, LIMIT);
     }
 
     /// A row with a segmented choice on the right.
@@ -1858,7 +1905,8 @@ impl App {
             }
             SLEEP => self.set.sleep_secs = SLEEPS[i.min(3)],
             DISCARD => self.set.discard_min = DISCARDS[i.min(3)],
-            LIMIT => self.set.mem_limit = LIMITS[i.min(3)],
+            LIMIT if i < LIMITS.len() => self.set.mem_limit = LIMITS[i],
+            LIMIT => {}
             BURN => self.set.burn_min = BURNS[i.min(3)],
             LANG => {
                 self.set.lang = i.min(lang::LANGS.len() - 1);
@@ -1884,6 +1932,15 @@ impl App {
                     self.sync_still();
                 }
                 13 => self.handle(Ev::ToggleDarkWeb),
+                14 => self.set.ram_strict = !self.set.ram_strict,
+                15 => self.set.game_mode = !self.set.game_mode,
+                16 if self.set.recall => {
+                    self.set.recall = false;
+                    if crate::recall::any(&self.dir) {
+                        self.modals.push(Modal::AskRecallClear);
+                    }
+                }
+                16 => self.set.recall = true,
                 7 => self.toggle_drive(),
                 6 => {
                     self.set.ram_cache = !self.set.ram_cache;
@@ -1915,6 +1972,8 @@ impl App {
                 14 => self.modals.push(Modal::DownloadDir),
                 15 => self.open_name(CUSTOM_ENGINE, &self.set.custom_engine.clone()),
                 10 => self.modals.push(Modal::ExportMarks),
+                16 => self.command(Cmd::Desks),
+                17 => self.command(Cmd::Recall),
                 _ => self.handle(Ev::Douse),
             },
         }
@@ -1945,6 +2004,9 @@ impl App {
             Page::History => ("\u{E81C}", trf("{} kunjungan tersimpan di komputer ini", &[&n])),
             Page::Bookmarks if self.open_dir().is_empty() => ("\u{E735}", trf("{} situs tersimpan", &[&self.marks.len()])),
             Page::Bookmarks => ("\u{E8B7}", trf("{} situs tersimpan", &[&(n - 1)])),
+            Page::Recall if self.recall_q.is_empty() => ("\u{E82D}", tr("Cukup tulis kalimat yang kamu ingat").to_string()),
+            Page::Recall if self.recall_busy => ("\u{E82D}", trf("Mencari “{}”…", &[&self.recall_q])),
+            Page::Recall => ("\u{E82D}", trf("{} halaman cocok dengan “{}”", &[&n, &self.recall_q])),
             _ => ("\u{E950}", trf("Total {} MB  ·  diperbarui otomatis", &[&self.mem_total()])),
         };
         let head = match page {
@@ -1954,11 +2016,16 @@ impl App {
         let button = match page {
             Page::History if n > 0 => tr("Hapus semua"),
             Page::Bookmarks => tr("Tambah"),
+            Page::Recall => tr("Cari"),
             _ => "",
         };
         let bw = if button.is_empty() { 0 } else { c.text_width(button, &self.fonts.semi) + s(62) };
         self.hero(&c, hero, &head, &sub, bw);
         let marks = if page == Page::Bookmarks { self.mark_rows() } else { Vec::new() };
+        let mem = if page == Page::Memory { self.mem_rows() } else { Vec::new() };
+        if page == Page::Recall {
+            self.pill(&c, rect(hero.right - s(20) - bw, y0 + s(25), bw, s(38)), "\u{E721}", "Cari", Hit::Find, true);
+        }
         if page == Page::History && n > 0 {
             self.pill(&c, rect(hero.right - s(20) - bw, y0 + s(25), bw, s(38)), "\u{E74D}", "Hapus semua", Hit::ClearHistory, false);
         } else if page == Page::Bookmarks {
@@ -1966,7 +2033,9 @@ impl App {
         }
         let y1 = y0 + s(100);
         if n == 0 {
-            let m = if page == Page::History { tr("Belum ada riwayat") } else { tr("Belum ada bookmark. Klik bintang di kotak alamat untuk menambah.") };
+            let m = if page == Page::Recall {
+                if self.recall_q.is_empty() || self.recall_busy { "" } else { tr("Tidak ada yang cocok. Coba kata lain dari halaman itu.") }
+            } else if page == Page::History { tr("Belum ada riwayat") } else { tr("Belum ada bookmark. Klik bintang di kotak alamat untuk menambah.") };
             self.empty(&c, rect(x, y1, w, s(160)), glyph, m);
         }
         let first = ((area.top - y1) / rh).max(0) as usize;
@@ -1975,7 +2044,10 @@ impl App {
             if y > area.bottom {
                 break;
             }
-            let (title, sub, right, del) = self.row(i);
+            let (title, sub, right, del) = match mem.get(i) {
+                Some(m) => (m.0.clone(), crate::bill::site(&m.1).to_string(), format!("{:.1} MB", m.2 as f64 / 1048576.0), false),
+                None => self.row(i),
+            };
             let r = rect(x, y, w, rh - s(8));
             let g = self.glow(Hit::Row(i)).max(self.glow(Hit::RowDel(i)));
             self.card(&c, &r, if page == Page::Memory { 0.0 } else { g });
@@ -1986,18 +2058,26 @@ impl App {
             let mut end = r.right - s(16);
             let mut l = x + s(18);
             if page == Page::Memory {
-                self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else { "\u{E950}" });
+                if mem[i].1.is_empty() {
+                    self.chip(&c, l, cy, s(34), if i == 0 { "\u{ECAD}" } else { "\u{E950}" });
+                } else {
+                    self.badge(&c, &mem[i].1, &title, l + s(4), cy - s(13), s(26), self.icons.get(host_of(&mem[i].1)));
+                }
                 l += s(48);
-                let max = self.mem.iter().map(|m| m.1).max().unwrap_or(1).max(1);
+                let max = mem.iter().map(|m| m.2).max().unwrap_or(1).max(1);
                 let full = s(240).min(w / 3);
                 let bar = rect(end - s(84) - full, cy - s(4), full, s(8));
                 c.round(&bar, s(4), op(k.hover));
-                let bw = (full as u64 * self.mem[i].1 / max) as i32;
+                let bw = (full as u64 * mem[i].2 / max) as i32;
                 c.round2(&rect(bar.left, bar.top, bw.max(s(8)), s(8)), s(4), ga, gb);
                 c.text(&right, &rect(end - s(78), r.top, s(78), r.bottom - r.top), &self.fonts.semi, k.text, RIGHT);
                 end = bar.left - s(12);
             } else {
                 match marks.get(i) {
+                    _ if page == Page::Recall => {
+                        let u = &self.recall_hits[i].url;
+                        self.badge(&c, u, &title, l, cy - s(13), s(26), self.icons.get(host_of(u)));
+                    }
                     Some(e) => self.mark_badge(&c, *e, l, cy - s(13), s(26)),
                     None => self.badge(&c, &sub, &title, l, cy - s(13), s(26), self.icons.get(host_of(&sub))),
                 }
@@ -2094,6 +2174,7 @@ impl App {
                         step("", &format!("{:.0}%", zoom.unwrap_or(1.0) * 100.0), Cmd::ZoomReset),
                         step("\u{E710}", "", Cmd::ZoomIn),
                         cmd("\u{E756}", "Palet Perintah", "Ctrl+K", Cmd::Palette),
+                        cmd("\u{E735}", "Khas Levser", "", Cmd::Unique),
                         cmd("\u{E81C}", "Riwayat", "Ctrl+H", Cmd::History),
                         cmd("\u{E734}", "Bookmark", "Ctrl+Shift+O", Cmd::Bookmarks),
                         cmd("\u{E896}", "Unduhan", "Ctrl+J", Cmd::Downloads),
@@ -2130,6 +2211,59 @@ impl App {
                     v.push(item("\u{E710}", "Profil baru…", "", Some(Ev::NewProfile)));
                     self.open_menu(v, 260, 9, None);
                 }
+                Modal::UniqueMenu => {
+                    let web = self.tabs[self.active].page == Page::Web;
+                    let mut v = Vec::new();
+                    if desk::owner() {
+                        v.push(cmd("\u{E7F4}", "Mode Meja", "", Cmd::Desks));
+                    }
+                    if web {
+                        v.push(cmd("\u{E8EA}", "Kirim halaman ke HP", "", Cmd::Phone));
+                        v.push(cmd("\u{E9D9}", "Tagihan situs", "", Cmd::Bill));
+                    }
+                    if !self.private {
+                        v.push(cmd("\u{E82D}", "Cari di yang pernah dibaca", "", Cmd::Recall));
+                    }
+                    v.push(Item { on: self.gaming, ..cmd("\u{E7FC}", "Mode Game", "", Cmd::Game) });
+                    v.push(item("\u{EC4A}", "Atur batas memori", "", Some(Ev::Section(2))));
+                    let own: Vec<usize> = (0..FAMILY.len()).filter(|i| store::companion(FAMILY[*i].0).is_some()).collect();
+                    if !own.is_empty() {
+                        v.push(sep());
+                    }
+                    v.extend(own.into_iter().map(|i| Item { look: Look::Row, glyph: "\u{E8A7}", text: FAMILY[i].0.into(), key: "", on: false, ev: Some(Ev::Companion(i)) }));
+                    self.open_menu(v, 300, 17, Some(Hit::Menu));
+                }
+                Modal::DeskMenu => {
+                    let desks = desk::list(&self.dir);
+                    let mut v: Vec<Item> = desks.iter().map(|d| Item { look: Look::Row, glyph: "\u{E7F4}", text: d.name.clone(), key: "", on: d.on, ev: Some(Ev::DeskOpen(d.name.clone())) }).collect();
+                    if desks.is_empty() {
+                        v.push(item("", "Belum ada meja", "", None));
+                    }
+                    v.push(sep());
+                    v.push(item("\u{E74E}", "Simpan jendela sebagai meja…", "", Some(Ev::DeskSave)));
+                    if !desks.is_empty() {
+                        v.push(item("\u{E74D}", "Hapus meja…", "", Some(Ev::DeskDelMenu)));
+                    }
+                    self.open_menu(v, 290, 18, Some(Hit::Set(BUTTON, 16)));
+                }
+                Modal::DeskDelMenu => {
+                    let v = desk::list(&self.dir).into_iter().map(|d| Item { look: Look::Row, glyph: "\u{E74D}", text: d.name.clone(), key: "", on: false, ev: Some(Ev::DeskAsk(d.name)) }).collect();
+                    self.open_menu(v, 290, 19, Some(Hit::Set(BUTTON, 16)));
+                }
+                Modal::AskDesk(n) => {
+                    let on = desk::list(&self.dir).iter().any(|d| d.on && d.name == n);
+                    let t = if on { "Hapus meja {}? Jendela yang terbuka sekarang tetap ada." } else { "Hapus meja {} beserta daftar tabnya? Tindakan ini tidak bisa dibatalkan." };
+                    self.open_ask(trf(t, &[&n]), "Hapus", Some(Ev::DeskDel(n)), true)
+                }
+                Modal::AskRecall => self.open_ask(
+                    "Levser bisa mengingat isi halaman yang kamu baca, supaya kamu bisa mencarinya lewat kalimat yang kamu ingat. Isinya terenkripsi di komputer ini saja. Jendela privat, Tab Bara, dan halaman dengan kolom password tidak pernah dicatat. Nyalakan?".into(),
+                    "Nyalakan",
+                    Some(Ev::RecallOn),
+                    true,
+                ),
+                Modal::AskRecallClear => self.open_ask("Hapus juga isi halaman yang sudah diingat?".into(), "Hapus", Some(Ev::RecallClear), true),
+                Modal::Phone => self.open_sheet(true),
+                Modal::Bill => self.open_sheet(false),
                 Modal::Meter => {
                     let n = self.sleepable();
                     let limit = if self.set.mem_limit == 0 { tr("tanpa batas").to_string() } else { trf("batas {} MB", &[&self.set.mem_limit]) };
@@ -2138,6 +2272,7 @@ impl App {
                         sep(),
                         item("\u{E708}", &if n > 0 { trf("Padamkan {} tab lain", &[&n]) } else { tr("Padamkan tab lain").into() }, "", Some(Ev::Douse)),
                         cmd("\u{E950}", "Rincian memori", "", Cmd::Memory),
+                        cmd("\u{E9D9}", "Tagihan situs", "", Cmd::Bill),
                         item("\u{E713}", "Atur batas memori", "", Some(Ev::Section(2))),
                     ];
                     self.open_menu(v, 280, 2, Some(Hit::Meter));
@@ -2366,7 +2501,11 @@ impl App {
                     let mut v = vec![row("\u{E714}", tr("Media di halaman ini").into(), "", None), sep()];
                     // As many as fit on a small screen; the best ones come first.
                     for m in self.tabs[self.active].media.iter().take(14) {
-                        let glyph = if m.kind == crate::media::Kind::Audio { "\u{E8D6}" } else { "\u{E768}" };
+                        let glyph = match m.kind {
+                            crate::media::Kind::Audio => "\u{E8D6}",
+                            crate::media::Kind::Image => "\u{E8B9}",
+                            _ => "\u{E768}",
+                        };
                         v.push(row(glyph, m.display_label(), m.badge(), Some(Ev::MediaDl(m.clone()))));
                     }
                     v.push(sep());
@@ -2457,6 +2596,12 @@ impl App {
                     p = POINT { x: side_x(r.right - w, w, self.client_w()), y: r.bottom + self.s(6) };
                     let _ = ClientToScreen(self.hwnd, &mut p);
                 }
+                // Opened from the command palette: at its place, not wherever the mouse happens to be.
+                None if matches!(tag, 18 | 19) => {
+                    let mut r = RECT::default();
+                    let _ = GetWindowRect(self.hwnd, &mut r);
+                    p = POINT { x: (r.left + r.right - w) / 2, y: r.top + self.s(86) };
+                }
                 None => {
                     let _ = GetCursorPos(&mut p);
                     // Right-click menus open in the reading direction.
@@ -2533,6 +2678,19 @@ impl App {
         [title, url].into_iter().for_each(crate::edit_side);
         self.show_pop(Pop { kind: Kind::AddMark { title, url }, sel: 1, tag: 0, w, h }, p);
         let _ = unsafe { SetFocus(Some(title)) };
+    }
+
+    /// Start another program of the Lev family, or open its download page.
+    pub(super) fn open_companion(&mut self, i: usize) {
+        let Some((name, repo, ..)) = FAMILY.get(i) else { return };
+        match store::companion(name) {
+            Some(p) => {
+                if let Err(e) = std::process::Command::new(&p).current_dir(p.parent().unwrap_or(&p)).spawn() {
+                    self.modals.push(Modal::Msg(format!("{}\n\n{e}", trf("{} tidak bisa dibuka.", &[name]))));
+                }
+            }
+            None => self.open_new(&format!("https://github.com/LevXDev/{repo}/releases/latest")),
+        }
     }
 
     /// Name of the running profile ("default" = the main one).
@@ -2676,10 +2834,39 @@ impl App {
         out.push(cmd_item(tr("Bookmark"), "Browse and manage saved bookmarks", "Ctrl+Shift+O", false, PaletteAction::Cmd(Cmd::Bookmarks)));
         out.push(cmd_item(tr("Riwayat"), "Search visited pages", "Ctrl+H", false, PaletteAction::Cmd(Cmd::History)));
         out.push(cmd_item(tr("Unduhan"), "View active and completed downloads", "Ctrl+J", false, PaletteAction::Cmd(Cmd::Downloads)));
+        out.push(cmd_item(tr("Unduh dari tautan"), "Paste a link to a video or picture and download it", "", false, PaletteAction::Cmd(Cmd::Grab)));
         out.push(cmd_item(tr("Ekstensi"), "Chrome Web Store & unpacked CRX extensions", "", false, PaletteAction::Cmd(Cmd::Extensions)));
         out.push(cmd_item(tr("Pengaturan"), "Appearance, performance, privacy, DNS & search", "", false, PaletteAction::Cmd(Cmd::Settings)));
         out.push(cmd_item(tr("Buka lagi tab tertutup"), "Restore the most recently closed tab", "Ctrl+Shift+T", false, PaletteAction::Cmd(Cmd::Reopen)));
         out.push(cmd_item(tr("Layar penuh"), "Toggle borderless fullscreen mode", "F11", self.user_full, PaletteAction::Cmd(Cmd::Fullscreen)));
+
+        // Features born in Levser
+        if desk::owner() {
+            for d in desk::list(&self.dir) {
+                out.push(PaletteEntry {
+                    kind: "DESK",
+                    title: d.name.clone(),
+                    detail: format!("{} · {} windows · {} tabs", tr("Mode Meja"), d.windows, d.tabs),
+                    key: "",
+                    active: d.on,
+                    action: PaletteAction::OpenDesk(d.name),
+                });
+            }
+            out.push(cmd_item(tr("Mode Meja"), "Save these windows as a desk, open or delete one", "", false, PaletteAction::Cmd(Cmd::Desks)));
+        }
+        out.push(cmd_item(tr("Kirim halaman ke HP"), "Show a QR code that opens this page on a phone", "", false, PaletteAction::Cmd(Cmd::Phone)));
+        out.push(cmd_item(tr("Tagihan situs"), "RAM, data and blocked trackers of this site, as a card to share", "", false, PaletteAction::Cmd(Cmd::Bill)));
+        if !self.private {
+            out.push(cmd_item(tr("Cari di yang pernah dibaca"), "Find a page by a sentence you remember", "", self.set.recall, PaletteAction::Cmd(Cmd::Recall)));
+        }
+        out.push(cmd_item(tr("Mode Game"), "Sleep tabs and give the processor to the game", "", self.gaming, PaletteAction::Cmd(Cmd::Game)));
+        for (i, (name, _, what, always)) in FAMILY.iter().enumerate() {
+            let here = store::companion(name).is_some();
+            if here || *always {
+                let detail = if here { tr(what).to_string() } else { format!("{} · {}", tr(what), tr("belum terpasang, buka halaman unduhannya")) };
+                out.push(PaletteEntry { kind: "APP", title: name.to_string(), detail, key: "", active: false, action: PaletteAction::Companion(i) });
+            }
+        }
 
         // Open tabs (instant fuzzy tab switcher)
         for (idx, t) in self.tabs.iter().enumerate() {
@@ -2779,11 +2966,35 @@ impl App {
     pub(super) fn pop_typed(&mut self) {
         let engine_idx = self.set.engine;
         let custom = self.set.custom_engine.clone();
+        let recall = self.set.recall && !self.private;
         let Some(p) = &mut self.pop else { return };
         let Kind::Palette { edit, all, shown } = &mut p.kind else { return };
         let q = win_text(*edit);
         let qt = q.trim();
-        let mut next = crate::palette::filter_entries(all, qt, if qt.is_empty() { PALETTE_MAX } else { PALETTE_MAX - 1 });
+        // A sentence is more likely something to look up again than a command.
+        let read = recall && qt.chars().count() >= 4;
+        let mut next = crate::palette::filter_entries(all, qt, PALETTE_MAX - !qt.is_empty() as usize - read as usize);
+        if let Some(mb) = crate::palette::ram_limit(qt) {
+            next.truncate(PALETTE_MAX - 2 - read as usize);
+            next.insert(0, crate::palette::PaletteEntry {
+                kind: "CMD",
+                title: if mb == 0 { tr("Batas memori: mati").into() } else { trf("Batas memori: {} MB", &[&mb]) },
+                detail: tr("Tab yang paling besar ditidurkan, lalu dilepas, sampai pas").into(),
+                key: "ENTER",
+                active: false,
+                action: crate::palette::PaletteAction::Ram(mb),
+            });
+        }
+        if read {
+            next.push(crate::palette::PaletteEntry {
+                kind: "READ",
+                title: format!("{} “{}”", tr("Cari di yang pernah dibaca"), qt),
+                detail: tr("Cukup tulis kalimat yang kamu ingat").into(),
+                key: "",
+                active: false,
+                action: crate::palette::PaletteAction::FindRead(qt.to_string()),
+            });
+        }
         if !qt.is_empty() {
             let resolved = store::resolve_with_custom(qt, engine_idx, &custom);
             next.push(crate::palette::PaletteEntry {
@@ -2859,6 +3070,10 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
+            Kind::Sheet(_) => {
+                let b = self.sheet_buttons(p);
+                (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
+            }
             Kind::AddMark { .. } | Kind::Rename { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
@@ -2933,6 +3148,9 @@ impl App {
             let _ = unsafe { InvalidateRect(Some(self.menu), None, false) };
             return;
         }
+        if let (0, Some(Kind::Sheet(_))) = (at, self.pop.as_ref().map(|p| &p.kind)) {
+            return self.sheet_copy();
+        }
         if let Some(Kind::AddMark { title, url }) = self.pop.as_ref().map(|p| &p.kind) {
             let (te, ue) = (*title, *url);
             if at == 1 {
@@ -2987,6 +3205,10 @@ impl App {
                         let id = self.tabs[self.active].id;
                         self.modals.push(Modal::Tear(id, None));
                     }
+                    PaletteAction::OpenDesk(n) => self.modals.push(Modal::DeskOpen(n)),
+                    PaletteAction::Ram(mb) => self.set_budget(mb),
+                    PaletteAction::FindRead(q) => self.find_read(q),
+                    PaletteAction::Companion(i) => self.open_companion(i),
                     PaletteAction::CheckUpdate => {
                         self.section = 8;
                         self.open_page(Page::Settings);
@@ -3005,6 +3227,13 @@ impl App {
                     if !clean.is_empty() && clean != "default" {
                         self.switch_profile(&clean);
                     }
+                } else if g == DESK_NEW {
+                    self.modals.push(Modal::DeskSaveAs(name));
+                } else if g == GRAB_LINK {
+                    self.close_pop();
+                    return self.handle(Ev::Grab(name));
+                } else if g == READ_FIND {
+                    self.find_read(name);
                 } else if g == CUSTOM_ENGINE {
                     self.set.custom_engine = name.trim().to_string();
                     self.save_settings();
@@ -3104,7 +3333,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. } | Kind::Sheet(_) => p.sel = 1 - p.sel.clamp(0, 1),
             },
             _ => return,
         }
@@ -3215,6 +3444,9 @@ impl App {
             }
             Kind::Rename { group, .. } => {
                 let (head, label, ok) = match *group {
+                    DESK_NEW => (tr("Simpan jendela sebagai meja"), tr("Nama meja, misalnya Kerja atau Game"), tr("Simpan")),
+                    GRAB_LINK => (tr("Unduh dari tautan"), tr("Tempel tautan video atau gambar"), tr("Unduh")),
+                    READ_FIND => (tr("Cari di yang pernah dibaca"), tr("Tulis kalimat yang kamu ingat"), tr("Cari")),
                     PROFILE_NEW => (tr("Profil baru"), tr("Nama profil"), tr("Buat")),
                     CUSTOM_ENGINE => (tr("Mesin pencari kustom"), tr("URL pencarian (mis. https://kagi.com/search?q={q})"), tr("Simpan")),
                     AWAKE_NEW => (tr("Situs yang tidak ditidurkan"), tr("Alamat situs, misalnya spotify.com"), tr("Tambah")),
@@ -3301,6 +3533,9 @@ impl App {
                         "REC" => 0xf59e0b,
                         "BM" => 0x38bdf8,
                         "WEB" => 0xa78bfa,
+                        "DESK" => 0xec4899,
+                        "READ" => 0xf472b6,
+                        "APP" => 0x2dd4bf,
                         _ => self.ac(),
                     };
                     let pill = rect(r.left + s(12), r.top + s(9), s(40), s(20));
@@ -3339,6 +3574,20 @@ impl App {
                 c.text("↑↓ navigate   Enter run   Esc close   ·   !g !gh !yt !ddg !w !r", &rect(s(14), fy, p.w - s(110), s(29)), &self.fonts.small, k.dim, LEFT);
                 let count_txt = format!("{} / {}", shown.len(), all.len());
                 c.text(&count_txt, &rect(p.w - s(96), fy, s(82), s(29)), &self.fonts.small, self.ac(), RIGHT);
+            }
+            Kind::Sheet(sh) => {
+                self.paint_sheet(&c, sh, p.w, p.h);
+                for (i, r) in self.sheet_buttons(p).iter().enumerate() {
+                    if p.sel == i as i32 {
+                        c.round2(&inset(r, -s(3)), s(22), 0x60 << 24 | ga & 0xffffff, 0x60 << 24 | gb & 0xffffff);
+                    }
+                    if i == 1 {
+                        c.round2(r, s(19), ga, gb);
+                    } else {
+                        c.round(r, s(19), op(k.hover));
+                    }
+                    c.text(tr(if i == 1 { "Oke" } else { Self::sheet_label(sh) }), r, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                }
             }
             Kind::Ask(text, ok, ev, cancel) => {
                 c.round2(&rect(-s(4), -s(6), p.w + s(8), s(10)), s(2), ga, gb);

@@ -203,7 +203,7 @@ impl App {
         lang::set(set.lang);
         self.turn_around();
         engine::set_translate_cfg(&set.tr_lang, set.tr_quick);
-        self.tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web]
+        self.tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web, set.ram_strict, set.game_mode, set.recall]
             .map(|b| b as u8 as f32);
         self.set = set;
         self.sync_still();

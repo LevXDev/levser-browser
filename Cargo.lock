@@ -274,10 +274,11 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "levser"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "adblock",
  "flate2",
+ "qrcode",
  "serde",
  "serde_json",
  "webview2-com",
@@ -287,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "levser-setup"
-version = "1.2.2"
+version = "1.3.0"
 dependencies = [
  "windows",
  "winresource",
@@ -353,6 +354,12 @@ name = "psl-types"
 version = "2.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

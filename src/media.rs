@@ -37,6 +37,7 @@ pub enum Kind {
     Video,
     Audio,
     Hls,
+    Image,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +100,11 @@ impl MediaItem {
             "flac" => "FLAC",
             "wav" => "WAV",
             "ts" => "TS",
+            "jpg" => "JPG",
+            "png" => "PNG",
+            "webp" => "WEBP",
+            "gif" => "GIF",
+            "avif" => "AVIF",
             _ => "MEDIA",
         }
     }
@@ -291,6 +297,11 @@ fn ext_for_mime(mime: &str, fallback_ext: &str, kind: Kind) -> String {
     if kind == Kind::Hls {
         return "ts".into();
     }
+    if kind == Kind::Image {
+        let known = [("jpeg", "jpg"), ("png", "png"), ("webp", "webp"), ("gif", "gif"), ("avif", "avif")];
+        let by = |s: &str| known.iter().find(|k| s.contains(k.0) || s == k.1).map(|k| k.1);
+        return by(&m).or_else(|| by(fallback_ext)).unwrap_or("jpg").into();
+    }
     let from_mime = if m.contains("webm") {
         "webm"
     } else if m.contains("mp4") || m.contains("m4v") {
@@ -400,8 +411,8 @@ fn sort_items(list: &mut Vec<MediaItem>) {
         b.playing
             .cmp(&a.playing)
             .then_with(|| {
-                let ka = match a.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
-                let kb = match b.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
+                let ka = match a.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2, Kind::Image => 3 };
+                let kb = match b.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2, Kind::Image => 3 };
                 ka.cmp(&kb)
             })
             .then_with(|| quality_rank(&b.quality).cmp(&quality_rank(&a.quality)))
@@ -448,7 +459,34 @@ pub fn merge_item(list: &mut Vec<MediaItem>, item: MediaItem) {
     sort_items(list);
 }
 
-/// Lists the page's media elements. Runs only when the media menu is opened.
+/// The first web address in a text, such as what an app's "share" button copies. An address without "https://"
+/// counts only when it is all there is.
+pub fn find_link(text: &str) -> Option<String> {
+    let whole = |u: &str| split_address(u).is_ok_and(|(s, _)| s.1.contains('.') || s.1 == "localhost").then(|| u.to_string());
+    let found = text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>')).find_map(|w| {
+        let low = w.to_ascii_lowercase();
+        let at = [low.find("https://"), low.find("http://")].into_iter().flatten().min()?;
+        whole(w[at..].trim_end_matches([')', ',', '.', '،', '!', '؟']))
+    });
+    let t = text.trim();
+    found.or_else(|| whole(&format!("https://{t}")).filter(|_| !t.contains("://") && !t.contains(char::is_whitespace)))
+}
+
+/// A link that is itself a file, so that no page has to be opened.
+pub fn direct(url: &str) -> Option<MediaItem> {
+    let ext = url_ext(url);
+    let kind = match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" => Kind::Image,
+        "mp4" | "webm" | "mkv" | "mov" | "m4v" | "mp3" | "m4a" | "aac" | "ogg" | "flac" | "wav" | "m3u8" => {
+            return classify_request(url, true, "", "", "");
+        }
+        _ => return None,
+    };
+    let item = classify_request(url, true, "", "", "")?;
+    Some(MediaItem { kind, ext: ext_for_mime("", &ext, kind), ..item })
+}
+
+/// Lists the page's videos, sounds, and large pictures. Runs only when the user asks for them.
 pub const PAGE_JS: &str = r#"(()=>{try{
 const caption=el=>{
   const own=(el.getAttribute('aria-label')||el.title||'').trim();
@@ -464,15 +502,55 @@ for(const el of document.querySelectorAll('video,audio')){
   const src=el.currentSrc||el.src||(el.querySelector('source[src]')||{}).src||'';
   if(src||base.h||base.d)items.push({src:src.slice(0,8000),...base});
 }
+const have=new Set(items.map(i=>i.src.split('?')[0]));
+const add=(kind,src,w,h,t)=>{
+  try{src=new URL(src,location.href).href}catch(e){return}
+  const p=src.split('?')[0];
+  if(!/^https?:/.test(src)||src.length>8000||have.has(p)||/\.svg$/i.test(p))return;
+  have.add(p);items.push({kind,src,w:w|0,h:h|0,d:0,p:false,t:(t||'').replace(/\s+/g,' ').trim().slice(0,72)});
+};
+const meta=n=>[...document.querySelectorAll('meta[property="'+n+'"],meta[name="'+n+'"]')].map(m=>m.content).filter(Boolean);
+for(const u of [...meta('og:video:secure_url'),...meta('og:video')].slice(0,2))if(/\.(mp4|webm|mov|m3u8)(\?|$)/i.test(u))add('video',u,0,0,'');
+// These sites play videos in pieces, but name the whole file in the data of the page. Only what belongs to the
+// address counts; the same data also describes other people's videos.
+if(/(^|\.)(instagram|facebook|threads|pinterest|tiktok)\.[a-z.]+$/.test(location.hostname)){
+  const id=new URLSearchParams(location.search).get('v')||(location.pathname.match(/[A-Za-z0-9_-]{8,}/g)||[]).pop();
+  const name=/tiktok/.test(location.hostname)?document.title:meta('og:title')[0]||document.title;
+  const one=[/"playAddr":"([^"]+)"/g,/"browser_native_hd_url":"([^"]+)"/g,/"playable_url_quality_hd":"([^"]+)"/g,/"browser_native_sd_url":"([^"]+)"/g,/"playable_url":"([^"]+)"/g,/"V_720P":\{[^}]*?"url":"([^"]+)"/g,/"v720P":\{[^}]*?"url":"([^"]+)"/g];
+  for(const s of id?document.scripts:[]){
+    const text=s.textContent,at=text.indexOf(id);
+    if(at<0)continue;
+    const plain=u=>{try{return JSON.parse('"'+u+'"')}catch(e){return ''}};
+    let n=0;
+    for(const m of text.matchAll(/"video_versions":\[\{[^\]]*?"url":"([^"]+)"/g))if(n++<6)add('video',plain(m[1]),0,0,name);
+    for(const re of one){
+      let best=null;
+      for(const m of text.matchAll(re))if(!best||Math.abs(m.index-at)<Math.abs(best.index-at))best=m;
+      if(best){add('video',plain(best[1]),0,0,name);break} // the best quality comes first
+    }
+  }
+}
+const pics=[...document.images].map(el=>{
+  const w=el.naturalWidth,h=el.naturalHeight;
+  let src=el.currentSrc||el.src,bw=w;
+  for(const c of (el.srcset||'').split(/,\s+/)){const m=c.trim().match(/^(\S+)\s+(\d+)w$/);if(m&&+m[2]>bw){bw=+m[2];src=m[1]}}
+  return {src,w:bw,h:w?Math.round(h*bw/w):0,t:el.alt};
+}).filter(p=>p.w>=250&&p.h>=250).sort((a,b)=>b.w*b.h-a.w*a.h).slice(0,10);
+for(const p of pics)add('image',p.src,p.w,p.h,p.t||document.title);
+if(!pics.length)for(const u of meta('og:image').slice(0,1))add('image',u,0,0,document.title);
 return {title:(document.title||'').slice(0,200),ua:navigator.userAgent,items};
 }catch(e){return null}})()"#;
 
 /// Reads the answer of `PAGE_JS`: page title, user agent, and elements. The page can forge all of it.
 pub fn parse_page(v: &serde_json::Value) -> (String, String, Vec<DomMedia>) {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").trim().to_string();
-    let items = v["items"].as_array().map_or(&[][..], |a| a).iter().take(MAX_ITEMS).map(|e| DomMedia {
+    let items = v["items"].as_array().map_or(&[][..], |a| a).iter().take(2 * MAX_ITEMS).map(|e| DomMedia {
         src: text(&e["src"]),
-        kind: if e["kind"] == "audio" { Kind::Audio } else { Kind::Video },
+        kind: match e["kind"].as_str() {
+            Some("audio") => Kind::Audio,
+            Some("image") => Kind::Image,
+            _ => Kind::Video,
+        },
         width: e["w"].as_u64().unwrap_or(0).min(100_000) as u32,
         height: e["h"].as_u64().unwrap_or(0).min(100_000) as u32,
         duration: json_f64(&e["d"]),
@@ -486,7 +564,11 @@ pub fn parse_page(v: &serde_json::Value) -> (String, String, Vec<DomMedia>) {
 pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, ua: &str, dom: &[DomMedia], page_url: &str) {
     let page = clean_page_title(page_title);
     for d in dom {
-        let quality = if d.kind == Kind::Video { resolution_label(d.width, d.height) } else { String::new() };
+        let quality = match d.kind {
+            Kind::Video => resolution_label(d.width, d.height),
+            Kind::Image if d.width > 0 && d.height > 0 => format!("{}×{}", d.width, d.height),
+            _ => String::new(),
+        };
         if !d.src.starts_with("http://") && !d.src.starts_with("https://") {
             // Played through a script (blob:). It can only be matched when a single playlist was seen.
             let mut hls = list.iter_mut().filter(|m| m.kind == Kind::Hls);
@@ -746,7 +828,7 @@ impl Source {
             ua: sanitize_hdr(&item.ua),
             referer: sanitize_hdr(&item.referer),
             origin: sanitize_hdr(&item.origin),
-            dest: match item.kind { Kind::Video => "video", Kind::Audio => "audio", Kind::Hls => "empty" },
+            dest: match item.kind { Kind::Video => "video", Kind::Audio => "audio", Kind::Image => "image", Kind::Hls => "empty" },
             cookie: site.filter(|_| !cookie.is_empty()).map(|s| (s, sanitize_hdr(cookie))),
         }
     }
@@ -1052,7 +1134,11 @@ fn work(item: &MediaItem, cookie: &str, mut file: File, job: &Job) -> Fallible<(
     let first = job.parts.lock().ok().and_then(|p| p.first().cloned()).ok_or(FAILED)?;
     let mut mime = String::new();
     fetch(&src, &item.url, None, &mut file, job, Some(&mut mime))?;
-    let kind = if mime.starts_with("audio/") { Kind::Audio } else { item.kind };
+    let kind = match mime.split('/').next() {
+        Some("audio") => Kind::Audio,
+        Some("image") => Kind::Image,
+        _ => item.kind,
+    };
     Ok((first, ext_for_mime(&mime, &item.ext, kind)))
 }
 
@@ -1560,6 +1646,37 @@ pub fn mux_fmp4(video_path: &Path, audio_path: &Path, out_path: &Path, job: &Job
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_people_paste() {
+        let f = |t: &str| find_link(t).unwrap_or_default();
+        assert_eq!(f("  https://vm.tiktok.com/ZM1/ "), "https://vm.tiktok.com/ZM1/");
+        assert_eq!(f("Check this out! https://www.instagram.com/reel/C1/?igsh=a."), "https://www.instagram.com/reel/C1/?igsh=a");
+        assert_eq!(f("vimeo.com/76979871"), "https://vimeo.com/76979871");
+        for no in ["", "hello", "two words.com here", "file:///c:/a.mp4", "javascript:alert(1)", "https://"] {
+            assert_eq!(f(no), "", "{no}");
+        }
+    }
+
+    #[test]
+    fn links_to_files_need_no_page() {
+        let d = |u: &str| direct(u).map(|m| (m.kind, m.ext));
+        assert_eq!(d("https://a.test/x/Cat.JPEG?w=1"), Some((Kind::Image, "jpg".into())));
+        assert_eq!(d("https://a.test/v.mp4"), Some((Kind::Video, "mp4".into())));
+        assert_eq!(d("https://a.test/live.m3u8"), Some((Kind::Hls, "ts".into())));
+        assert_eq!(d("https://a.test/watch?v=1.mp4"), None);
+        assert_eq!(d("https://rr1.googlevideo.com/a.mp4"), None);
+        assert_eq!(ext_for_mime("image/webp", "jpg", Kind::Image), "webp");
+        assert_eq!(ext_for_mime("application/octet-stream", "png", Kind::Image), "png");
+    }
+
+    #[test]
+    fn pictures_come_after_videos() {
+        let dom = |src: &str, kind, w, h| DomMedia { src: src.into(), kind, title: "T".into(), width: w, height: h, duration: 0.0, playing: false };
+        let mut list = Vec::new();
+        enrich_from_dom(&mut list, "Page", "ua", &[dom("https://a.test/1.jpg", Kind::Image, 1080, 1350), dom("https://a.test/1.mp4", Kind::Video, 720, 1280)], "https://a.test/");
+        assert_eq!(list.iter().map(|m| (m.kind, m.quality.as_str())).collect::<Vec<_>>(), [(Kind::Video, "720p"), (Kind::Image, "1080×1350")]);
+    }
 
     #[test]
     fn classifies_requests() {

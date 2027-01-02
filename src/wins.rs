@@ -89,7 +89,7 @@ pub(super) fn route(apps: &[App], to: HWND, ev: &Ev) -> Vec<usize> {
     let find = |f: &dyn Fn(&App) -> bool| apps.iter().position(f).into_iter().collect::<Vec<_>>();
     let pop = || find(&|a| a.ext_pop.is_some());
     match ev {
-        Ev::EngineDied | Ev::Ext(ExtEv::Blur(_)) => (0..apps.len()).collect(),
+        Ev::EngineDied | Ev::SiteMem | Ev::Ext(ExtEv::Blur(_)) => (0..apps.len()).collect(),
         Ev::EnvReady(Ok(_)) => (0..apps.len()).filter(|i| apps[*i].env.is_none()).collect(),
         Ev::Ext(ExtEv::Size(..)) => pop(),
         _ => match ev.tab() {
@@ -256,7 +256,8 @@ impl App {
 
     /// The last window closes after the one that saves the session: add its tabs instead of losing them.
     pub(super) fn keep_orphans(&self) {
-        if self.detached && ORPHANS.get() && WINS.with_borrow(|w| w.len()) == 1 {
+        // An open desk already remembers every window.
+        if desk::current(&self.dir).is_empty() && self.detached && ORPHANS.get() && WINS.with_borrow(|w| w.len()) == 1 {
             self.keep_tabs();
         }
     }
@@ -423,12 +424,13 @@ pub(super) fn tear(from: HWND, id: u64, grab: Option<(i32, i32)>) {
 
 /// Close every window of this process, keeping all tabs for the next start. Used by the updater.
 pub(super) fn quit_all() {
+    desk::keep();
     let all = APPS.with_borrow_mut(|apps| {
         for a in apps.iter_mut() {
             a.dl_guard(None);
             a.save_all();
         }
-        apps.iter().filter(|a| a.detached).for_each(App::keep_tabs);
+        apps.iter().filter(|a| a.detached && desk::current(&a.dir).is_empty()).for_each(App::keep_tabs);
         // The window that owns the session goes last.
         let mut v: Vec<(bool, HWND)> = apps.iter().map(|a| (!a.detached, a.hwnd)).collect();
         v.sort_by_key(|x| x.0);

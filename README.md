@@ -15,6 +15,16 @@
   <img src="screenshot/home-en.png" width="88%" alt="Levser Browser New Tab Page">
 </p>
 
+## What's New in v1.3.0
+
+- **Download from a Link** — A new toolbar button: paste a link, Levser opens the page itself and lists the videos and pictures it finds. No third-party website in between. Works on pages such as TikTok, Instagram, Facebook, and Pinterest; YouTube and DRM-protected videos are not supported.
+- **Desk Mode** — Save all windows with their tabs and their places on every monitor, and switch between desks from `Ctrl+K`. Desks that are not open use no RAM.
+- **RAM Budget** — Type `ram 800` in `Ctrl+K` and Levser puts the largest tabs to sleep, then unloads them, to stay near it. The memory page now shows how much each site uses.
+- **Game Mode** — While a game runs, tabs sleep and the game gets the processor first.
+- **Site Bill** — RAM, data received, and blocked trackers of a site on one card, ready to copy as a picture.
+- **Search in What You Read** *(off by default)* — Find a page again by a sentence you remember. The text stays encrypted on your computer; private windows, Ghost tabs, and pages with a password field are never recorded.
+- **Send Page to Phone** — A QR code made on your computer, without any server.
+
 ## What's New in v1.2.2
 
 - **Live Tab Tear-Off** — Pull a tab out and its window follows your mouse right away, across monitors, without reloading the page. Drop it on another window's tab bar to put it back.
@@ -118,7 +128,7 @@ Measured side-by-side on the **same machine** with isolated clean profiles (`LEV
 
 ### Feature Comparison
 
-| Feature | **Levser Browser v1.2.2** | **Brave Browser** | **Google Chrome** |
+| Feature | **Levser Browser v1.3.0** | **Brave Browser** | **Google Chrome** |
 | :--- | :---: | :---: | :---: |
 | **UI & Shell Language** | **100% Native Rust (Win32 + GDI+)** | C++ Chromium Views | C++ Chromium Views |
 | **Built-in Ad & Tracker Blocker** | **Brave `adblock-rust` (`154,184` rules, `100/100`)** + YouTube engine | **Brave `adblock-rust`** (full lists) | None (requires extension; MV3 limits) |

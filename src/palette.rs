@@ -16,6 +16,29 @@ pub enum PaletteAction {
     SavePage,
     DetachTab,
     CheckUpdate,
+    OpenDesk(String),
+    /// Set the memory limit, in MB.
+    Ram(u64),
+    /// Search the pages that were read.
+    FindRead(String),
+    Companion(usize),
+}
+
+/// "RAM 800", "ram 1.5 gb", or "ram off": a memory limit in MB, where 0 means none.
+pub fn ram_limit(q: &str) -> Option<u64> {
+    let q = q.trim().to_lowercase();
+    let rest = ["ram", "memory", "mem", "الرام", "رام", "ذاكرة"].iter().find_map(|w| q.strip_prefix(w))?.trim_start_matches([':', '=', ' ']);
+    if ["off", "0", "mati"].contains(&rest) {
+        return Some(0);
+    }
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+    let n: f64 = rest[..end].parse().ok()?;
+    let mb = match rest[end..].trim() {
+        "gb" | "g" => n * 1024.0,
+        "" | "mb" | "m" => n,
+        _ => return None,
+    };
+    (200.0..=65536.0).contains(&mb).then_some(mb as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +160,17 @@ mod tests {
         assert!(s_exact > s_prefix);
         assert!(s_prefix > 0 && s_word > 0);
         assert!(s_miss.is_none());
+    }
+
+    #[test]
+    fn ram_limit_reads_what_people_type() {
+        assert_eq!(ram_limit("RAM 800"), Some(800));
+        assert_eq!(ram_limit("ram 1.5 GB"), Some(1536));
+        assert_eq!(ram_limit("رام 700"), Some(700));
+        assert_eq!(ram_limit("ram off"), Some(0));
+        for bad in ["ram", "ram 5", "ram prices 2024", "800", "rambo", "ram 800 eur"] {
+            assert_eq!(ram_limit(bad), None, "{bad}");
+        }
     }
 
     #[test]

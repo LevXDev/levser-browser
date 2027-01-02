@@ -26,6 +26,8 @@ use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "desk.rs"]
+pub(crate) mod desk;
 #[path = "dl.rs"]
 pub(crate) mod dl;
 #[path = "ext.rs"]
@@ -74,6 +76,7 @@ pub const WM_TRANSLATE: u32 = WM_APP + 7;
 pub const WM_MEDIA: u32 = WM_APP + 8;
 /// Sent by the background search-suggestion thread when results arrive.
 pub const WM_SUGGEST: u32 = WM_APP + 9;
+pub const WM_RECALL: u32 = WM_APP + 10;
 /// Tab, the playlist that was read, and what it holds.
 type MediaReply = (u64, String, Vec<crate::media::MediaItem>);
 type Painted = (String, i32, i32, Vec<u32>);
@@ -85,6 +88,8 @@ pub enum Cmd {
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader, Translate, Media,
     Palette, SavePage, DarkWeb, Douse,
+    Unique, Desks, Phone, Bill, Recall, Game,
+    Grab,
 }
 
 pub enum ExtEv {
@@ -281,8 +286,30 @@ pub enum Ev {
     MediaProbe(u64, crate::media::MediaItem, String),
     MediaMsg,
     MediaDl(crate::media::MediaItem),
+    /// Find what can be downloaded at this link.
+    Grab(String),
+    GrabTick,
     /// Start the download: cookies, and whether it may be listed on disk.
     MediaGo(crate::media::MediaItem, String, bool),
+    /// Show a message.
+    Say(String),
+    DeskOpen(String),
+    /// Ask for the name under which the open windows are saved.
+    DeskSave,
+    DeskDelMenu,
+    DeskAsk(String),
+    DeskDel(String),
+    /// The memory of each tab was measured.
+    SiteMem,
+    /// Address and text of a page that has been read for a while.
+    PageText(u64, String, String),
+    /// The user agreed to have pages remembered.
+    RecallOn,
+    RecallMsg,
+    /// Delete the text of every page that was remembered.
+    RecallClear,
+    /// Open another program of the Lev family, by its place in `ui::FAMILY`.
+    Companion(usize),
 }
 
 pub enum Modal {
@@ -338,21 +365,36 @@ pub enum Modal {
     QuitAll,
     /// Other Levser processes keep the program file in use; this installer waits for them.
     AskUpdate(PathBuf),
+    /// Menu with the features born in Levser.
+    UniqueMenu,
+    DeskMenu,
+    DeskDelMenu,
+    AskDesk(String),
+    /// Open, save, or refresh a desk; see `desk`.
+    DeskOpen(String),
+    DeskSaveAs(String),
+    DeskKeep,
+    AskRecall,
+    AskRecallClear,
+    /// The code that opens this page on a phone.
+    Phone,
+    /// What this site costs.
+    Bill,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
-    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, SettingsBtn, Omni, Tool(u8),
+    Find, Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, SettingsBtn, Omni, Tool(u8),
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, CheckUpdate, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Web, Home, History, Bookmarks, Settings, Memory, Downloads, Extensions }
+enum Page { Web, Home, History, Bookmarks, Settings, Memory, Downloads, Extensions, Recall }
 
 impl Page {
-    const INTERNAL: [(Page, &'static str, &'static str); 7] = [
+    const INTERNAL: [(Page, &'static str, &'static str); 8] = [
         (Page::Home, "levser://home", "Tab baru"),
         (Page::History, "levser://history", "Riwayat"),
         (Page::Bookmarks, "levser://bookmarks", "Bookmark"),
@@ -360,6 +402,7 @@ impl Page {
         (Page::Memory, "levser://memory", "Pemakaian memori"),
         (Page::Downloads, "levser://downloads", "Unduhan"),
         (Page::Extensions, "levser://extensions", "Ekstensi"),
+        (Page::Recall, "levser://recall", "Yang pernah dibaca"),
     ];
     fn from_url(u: &str) -> Page {
         let u = u.trim_end_matches('/').to_ascii_lowercase();
@@ -379,6 +422,9 @@ impl Page {
     }
 }
 
+/// How often the page of a pasted link is searched, every 0.7 seconds.
+const GRAB_LOOKS: u8 = 22;
+
 struct Tab {
     id: u64,
     /// Address of an extension's new tab page. Not shown in the address box.
@@ -390,6 +436,8 @@ struct Tab {
     media: Vec<crate::media::MediaItem>,
     /// Answers still expected before the media menu opens.
     media_wait: u32,
+    /// Looks left at the page of a pasted link, until something to download shows up; 0 = not looking.
+    grab: u8,
     page: Page,
     url: String,
     title: String,
@@ -410,6 +458,8 @@ struct Tab {
     pip: bool,
     /// Ember tab: when this tab burns out.
     burn: Option<Instant>,
+    /// Ticks this page has been on screen; 255 = its text was already remembered.
+    look: u8,
     /// Pinned tab: shown compactly on the left and never put to sleep.
     pinned: bool,
     /// Color group, 0 = no group, 1..=6 = color.
@@ -572,7 +622,7 @@ pub struct App {
     pop_closed: Option<(u8, Instant)>,
     anim: HashMap<Hit, f32>,
     /// Switch positions 0..1: ad blocking, bookmarks bar, tab restore, Living Crater, ... + smart dark web.
-    tog: [f32; 14],
+    tog: [f32; 17],
     /// The cursor is over the compact side tabs, and whether that bar is currently widened.
     side_hot: bool,
     side_open: bool,
@@ -643,6 +693,14 @@ pub struct App {
     /// Pre-warmed hidden WebView2 controller ready for instant 0 ms navigation on the next search or tab.
     warm_view: Option<View>,
     warm_creating: bool,
+    /// A game is running, or Game Mode was turned on by hand.
+    gaming: bool,
+    /// The last search in pages that were read: the text, its results, and whether it is still running.
+    recall_q: String,
+    recall_hits: Vec<crate::recall::Found>,
+    recall_busy: bool,
+    recall_tx: std::sync::mpsc::Sender<(String, Vec<crate::recall::Found>)>,
+    recall_rx: std::sync::mpsc::Receiver<(String, Vec<crate::recall::Found>)>,
     /// Hostnames already pre-resolved into the OS DNS cache during typing.
     dns_warmed: std::collections::HashSet<String>,
 }
@@ -663,7 +721,7 @@ impl Ev {
             ViewReady(id, _) | Title(id, _) | Source(id, ..) | Loading(id) | Loaded(id, ..) | Nav(id, ..) | Favicon(id, ..) | Audio(id, _)
             | Download(id, _) | PageFullscreen(id, _) | OpenTab(id, _) | OpenBack(id, _) | Search(id, _) | TrSelection(id, _) | Readable(id, _)
             | First(id) | CloseTab(id) | DlNew(id, _) | Dom(id) | Pip(id, ..) | TrReq(id, _) | MediaFound(id, _) | MediaPage(id, _)
-            | MediaProbe(id, ..) => *id,
+            | MediaProbe(id, ..) | PageText(id, ..) => *id,
             _ => return None,
         })
     }
@@ -716,6 +774,7 @@ pub fn drain() {
                     Some((i, match &ev {
                         Ev::EnvReady(Ok(e)) => Ev::EnvReady(Ok(e.clone())),
                         Ev::EngineDied => Ev::EngineDied,
+                        Ev::SiteMem => Ev::SiteMem,
                         Ev::Ext(ExtEv::Blur(h)) => Ev::Ext(ExtEv::Blur(*h)),
                         _ => return None,
                     }))
@@ -815,7 +874,8 @@ impl App {
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into(), ..Default::default() })
                 .to_vec()
         });
-        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web].map(|b| b as u8 as f32);
+        let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact, set.mark_icons, set.no_autoplay, set.dark_web, set.ram_strict, set.game_mode, set.recall].map(|b| b as u8 as f32);
+        let (recall_tx, recall_rx) = std::sync::mpsc::channel();
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (tr_tx, tr_rx) = std::sync::mpsc::channel();
         let (media_tx, media_rx) = std::sync::mpsc::channel();
@@ -925,6 +985,12 @@ impl App {
             sugg_rx,
             warm_view: None,
             warm_creating: false,
+            gaming: false,
+            recall_q: String::new(),
+            recall_hits: vec![],
+            recall_busy: false,
+            recall_tx,
+            recall_rx,
             dns_warmed: Default::default(),
         };
         lang::set(app.set.lang);
@@ -945,15 +1011,58 @@ impl App {
     }
 
     pub fn start(&mut self, url: Option<String>) {
-        let sess = if self.private || self.detached || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
+        let sess = if self.private || self.detached {
+            None
+        } else {
+            let desk = desk::begin(&self.dir, self.set.restore);
+            self.place = desk.as_ref().and_then(|d| d.place);
+            desk.map(|d| d.tabs).or_else(|| if self.set.restore { load(&self.dir, "sesi.json") } else { None })
+        };
+        self.start_with(sess, url);
+        // Pre-warm WebView2 & spare controller right after the first Win32 frame paints (~80 ms).
+        unsafe { SetTimer(Some(self.hwnd), 7, 80, None) };
+    }
+
+    /// Add the tabs of a saved session after the ones that are already open.
+    fn add_session(&mut self, s: Session) {
+        let old = self.tabs.len();
+        for t in &s.tabs {
+            let i = self.add_tab(&t.url, &t.title);
+            self.tabs[i].pinned = t.pinned;
+            self.tabs[i].group = if t.group as usize <= s.groups.len() { t.group } else { 0 };
+        }
+        self.groups = s.groups;
+        self.active = (old + s.active).min(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Replace everything in this window with the tabs of a desk.
+    fn use_session(&mut self, s: Session) {
+        self.close_pop();
+        self.hide_suggest();
+        if self.user_full {
+            self.set_full(false);
+        }
+        self.dl_guard(None);
+        let old = self.tabs.len();
+        self.add_session(s);
+        if self.tabs.len() == old {
+            self.add_tab("levser://home", "");
+            self.active = old;
+        }
+        self.tabs.drain(..old);
+        self.active -= old;
+        self.pressed = None;
+        self.dragged = false;
+        self.hover = None;
+        self.hits.clear();
+        self.activate(self.active);
+        self.drive();
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    fn start_with(&mut self, sess: Option<Session>, url: Option<String>) {
         if let Some(s) = sess {
-            for t in &s.tabs {
-                let i = self.add_tab(&t.url, &t.title);
-                self.tabs[i].pinned = t.pinned;
-                self.tabs[i].group = t.group;
-            }
-            self.groups = s.groups;
-            self.active = s.active.min(self.tabs.len().saturating_sub(1));
+            self.add_session(s);
         }
         if let Some(u) = url {
             self.add_tab(&store::resolve_with_custom(&u, self.set.engine, &self.set.custom_engine), "");
@@ -969,15 +1078,13 @@ impl App {
         }
         self.sync();
         self.drive();
-        // Pre-warm WebView2 & spare controller right after the first Win32 frame paints (~80 ms).
-        unsafe { SetTimer(Some(self.hwnd), 7, 80, None) };
     }
 
     /// Background warmup: boots WebView2 environment off the critical path, then pre-creates 1 spare hidden `View`
     /// so the very first search or new-tab navigation starts in <2 ms instead of waiting ~700 ms.
     fn warm_step(&mut self) {
         let _ = unsafe { KillTimer(Some(self.hwnd), 7) };
-        if self.minimized || self.intro.is_some() {
+        if self.minimized || self.intro.is_some() || self.gaming && self.env.is_some() {
             return;
         }
         if self.env.is_none() {
@@ -1164,22 +1271,26 @@ impl App {
 
     /// Window position from the last session.
     pub fn saved_place(&mut self) -> Option<Place> {
-        self.place = load(&self.dir, "jendela.json");
+        // The place in an open desk goes first; see `start`.
+        self.place = self.place.or_else(|| load(&self.dir, "jendela.json"));
         self.place
     }
-    fn save_place(&mut self) {
+    fn place_now(&self) -> Option<Place> {
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         // In full screen, the position from before it is the one remembered.
         match &self.windowed {
             Some((_, w)) => wp = *w,
-            None if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() => return,
+            None if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() => return None,
             None => {}
         }
         let show = SHOW_WINDOW_CMD(wp.showCmd as i32);
         let big = show == SW_SHOWMAXIMIZED || show == SW_SHOWMINIMIZED && wp.flags.contains(WPF_RESTORETOMAXIMIZED);
         let r = wp.rcNormalPosition;
-        let p = Some(Place(r.left, r.top, r.right, r.bottom, big));
-        if p != self.place && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "jendela.json", &p) {
+        Some(Place(r.left, r.top, r.right, r.bottom, big))
+    }
+    fn save_place(&mut self) {
+        let p = self.place_now();
+        if p.is_some() && p != self.place && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "jendela.json", &p) {
             self.place = p;
         }
     }
@@ -1192,13 +1303,13 @@ impl App {
         let blank = self.ext_newtab().filter(|u| u == url).unwrap_or_default();
         let title = if blank.is_empty() { title } else { tr("Tab baru") };
         self.tabs.push(Tab {
-            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0,
+            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0, grab: 0,
             page: if internal { Page::from_url(url) } else { Page::Web },
             url: if internal { String::new() } else { url.into() },
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
             icon: self.icons.get(host_of(url)).cloned(),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
-            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
+            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, look: 0, pinned: false, group: 0,
             translated: false, translating: false, tidy: 0, tidied: None,
         });
         self.tabs.len() - 1
@@ -1225,7 +1336,10 @@ impl App {
     fn entered_page(&mut self) {
         match self.cur().page {
             Page::Web => self.ensure_view(self.active),
-            Page::Memory => self.mem = engine::memory_report(self.env.as_ref()),
+            Page::Memory => {
+                self.mem = engine::memory_report(self.env.as_ref());
+                engine::ask_site_memory(self.env.as_ref());
+            }
             _ => {}
         }
     }
@@ -1623,10 +1737,38 @@ impl App {
         });
     }
 
+    /// Start with a pasted link: a file is downloaded, a page is opened and searched.
+    fn grab(&mut self, text: &str) {
+        let Some(url) = crate::media::find_link(text) else {
+            return self.modals.push(Modal::Msg(tr("Itu bukan tautan yang lengkap. Salin alamat video atau gambarnya, lalu tempel di sini.").into()));
+        };
+        if crate::media::refused(&url) {
+            return self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Levser tidak menyediakannya di sini.").into()));
+        }
+        if let Some(item) = crate::media::direct(&url) {
+            return self.handle(Ev::MediaDl(item));
+        }
+        if self.cur().page != Page::Web || self.cur().url != url {
+            // A link pasted in an Ember tab leaves no more traces than the tab itself.
+            let burn = self.cur().burn;
+            self.open_with(&url, burn);
+        }
+        self.cur().grab = GRAB_LOOKS;
+        unsafe { SetTimer(Some(self.hwnd), 8, 700, None) };
+    }
+
     /// Open the media menu once every answer is in, if the user is still on that tab.
     fn media_ready(&mut self, id: u64) {
-        let t = &self.tabs[self.active];
+        let t = &mut self.tabs[self.active];
         if t.id == id && t.media_wait == 0 && t.page == Page::Web {
+            if t.grab > 0 {
+                // Pictures are there long before a video is, so they have to wait for it a little.
+                let found = t.media.iter().any(|m| m.kind != crate::media::Kind::Image) || !t.media.is_empty() && t.grab < GRAB_LOOKS - 6;
+                if !found && t.grab > 1 {
+                    return;
+                }
+                t.grab = 0;
+            }
             self.modals.push(if t.media.is_empty() {
                 Modal::Msg(tr("Tidak ada media yang terdeteksi di halaman ini.").into())
             } else {
@@ -1715,8 +1857,18 @@ impl App {
             return;
         }
         self.save_place();
-        // Ember tabs are never written to disk.
-        let s = Session {
+        let s = self.session();
+        let raw = serde_json::to_string(&s).unwrap_or_default();
+        if raw != self.saved_session
+            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s)
+        {
+            self.saved_session = raw;
+        }
+    }
+
+    /// The tabs of this window for saving. Ember tabs are never written to disk.
+    fn session(&self) -> Session {
+        Session {
             tabs: self
                 .tabs
                 .iter()
@@ -1730,12 +1882,6 @@ impl App {
                 .collect(),
             active: self.tabs[..self.active].iter().filter(|t| t.burn.is_none()).count(),
             groups: self.groups.clone(),
-        };
-        let raw = serde_json::to_string(&s).unwrap_or_default();
-        if raw != self.saved_session
-            && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "sesi.json", &s)
-        {
-            self.saved_session = raw;
         }
     }
 
@@ -1871,6 +2017,9 @@ impl App {
                     let t = &mut self.tabs[i];
                     if !new_doc && t.tidy == 0 && url != t.url && t.tidied.is_none_or(|a| a.elapsed() > Duration::from_secs(60)) {
                         t.tidy = 3;
+                    }
+                    if self.tabs[i].url != url {
+                        self.tabs[i].look = 0;
                     }
                     self.tabs[i].url = url;
                     if !new_doc {
@@ -2206,7 +2355,8 @@ impl App {
             Ev::DelHistory(i) => {
                 let n = self.history.len();
                 if i < n {
-                    self.history.remove(n - 1 - i);
+                    let v = self.history.remove(n - 1 - i);
+                    self.forget_read(Some(v.url));
                     self.touch_history();
                     self.save_all();
                 }
@@ -2219,6 +2369,8 @@ impl App {
             Ev::PickedImage(p) => self.use_image(p),
             Ev::ClearHistory => {
                 self.history.clear();
+                self.forget_read(None);
+                crate::bill::forget();
                 self.touch_history();
                 self.closed.clear();
                 self.sugg_web.clear();
@@ -2233,6 +2385,41 @@ impl App {
                 None => self.modals.push(Modal::Msg(tr("Buka satu situs dulu, lalu coba lagi. Mesin web sedang tidak menyala.").into())),
             },
             Ev::Cmd(c) => self.command(c),
+            Ev::Say(t) => self.modals.push(Modal::Msg(t)),
+            Ev::DeskOpen(n) => self.modals.push(Modal::DeskOpen(n)),
+            Ev::DeskSave => self.open_name(ui::DESK_NEW, &desk::current(&self.dir)),
+            Ev::DeskDelMenu => self.modals.push(Modal::DeskDelMenu),
+            Ev::DeskAsk(n) => self.modals.push(Modal::AskDesk(n)),
+            Ev::DeskDel(n) => desk::delete(&self.dir, &n),
+            Ev::SiteMem => {
+                paint = self.cur().page == Page::Memory;
+                self.repaint_bill();
+            }
+            Ev::PageText(id, url, text) => {
+                paint = false;
+                // Things may have changed while the page answered.
+                let ok = self.index(id).is_some_and(|i| self.tabs[i].burn.is_none() && self.tabs[i].url == url);
+                if let (true, Some(text)) = (ok && self.set.recall && !self.private && crate::recall::wanted(&url), crate::recall::clean(&text)) {
+                    let title = self.index(id).map(|i| self.tabs[i].title.clone()).unwrap_or_default();
+                    let (dir, p) = (self.dir.clone(), crate::recall::Page { url, title, time: now(), text });
+                    std::thread::spawn(move || crate::recall::add(&dir, &p));
+                }
+            }
+            Ev::RecallOn => {
+                self.set.recall = true;
+                self.save_settings();
+                self.modals.push(Modal::Msg(tr("Mulai sekarang Levser mengingat isi halaman yang kamu baca. Cari lagi lewat Ctrl+K kapan saja.").into()));
+            }
+            Ev::RecallClear => self.forget_read(None),
+            Ev::RecallMsg => {
+                while let Ok((q, hits)) = self.recall_rx.try_recv() {
+                    if q == self.recall_q {
+                        self.recall_hits = hits;
+                        self.recall_busy = false;
+                    }
+                }
+            }
+            Ev::Companion(i) => self.open_companion(i),
             Ev::Go(t) => {
                 let u = store::resolve_with_custom(&t, self.set.engine, &self.set.custom_engine);
                 self.open_new(&u);
@@ -2269,14 +2456,18 @@ impl App {
             Ev::Focus => {
                 // The user may have just returned from Windows settings.
                 self.is_default = crate::shell::is_default();
-                if self.cur().page == Page::Web && !self.minimized && !wins::hold_focus(self.hwnd) {
+                // A menu opened by choosing something in the previous one must keep the focus, or it closes at once.
+                if self.cur().page == Page::Web && !self.minimized && self.pop.is_none() && !wins::hold_focus(self.hwnd) {
                     if let Some(v) = &self.cur().view {
                         v.focus();
                     }
                 }
                 paint = false;
             }
-            Ev::Save => self.save_all(),
+            Ev::Save => {
+                self.save_all();
+                self.modals.push(Modal::DeskKeep);
+            }
             Ev::Tick => {
                 self.ask_update();
                 self.refresh_exts();
@@ -2498,6 +2689,27 @@ impl App {
                     items.into_iter().for_each(|m| crate::media::merge_item(&mut t.media, m));
                     self.media_ready(id);
                 }
+            }
+            Ev::Grab(text) => self.grab(&text),
+            Ev::GrabTick => {
+                if self.tabs.iter().all(|t| t.grab == 0) {
+                    let _ = unsafe { KillTimer(Some(self.hwnd), 8) };
+                }
+                let t = &mut self.tabs[self.active];
+                if t.grab > 0 && t.err.is_some() {
+                    t.grab = 0; // the page itself says what went wrong
+                }
+                if t.grab > 0 && t.media_wait == 0 && t.page == Page::Web {
+                    if crate::media::refused(&t.url) {
+                        t.grab = 0;
+                        self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Levser tidak menyediakannya di sini.").into()));
+                    } else if let Some(v) = &t.view {
+                        t.grab = (t.grab - 1).max(1);
+                        t.media_wait = 1;
+                        v.ask_media(t.id);
+                    }
+                }
+                paint = false;
             }
             Ev::MediaDl(item) => {
                 let t = &self.tabs[self.active];
@@ -2920,6 +3132,11 @@ impl App {
                 let on = self.tabs[self.active].translated;
                 self.handle(if on { Ev::TrRestore } else { Ev::TrPage });
             }
+            Cmd::Grab => {
+                let clip = crate::media::find_link(&crate::clip_text(self.hwnd)).filter(|u| u.len() < 2000);
+                let here = Some(&self.tabs[self.active]).filter(|t| t.page == Page::Web && t.url.starts_with("http")).map(|t| t.url.clone());
+                self.open_name(ui::GRAB_LINK, &clip.or(here).unwrap_or_default());
+            }
             Cmd::Media => {
                 let t = &mut self.tabs[self.active];
                 match &t.view {
@@ -3006,6 +3223,109 @@ impl App {
             }
             Cmd::DarkWeb => self.handle(Ev::ToggleDarkWeb),
             Cmd::Douse => self.handle(Ev::Douse),
+            Cmd::Unique => self.modals.push(Modal::UniqueMenu),
+            Cmd::Desks | Cmd::Recall if self.private => self.modals.push(Modal::Msg(tr("Jendela privat tidak menyimpan apa pun, jadi fitur ini tidak tersedia di sini.").into())),
+            Cmd::Desks => self.modals.push(Modal::DeskMenu),
+            Cmd::Recall if self.set.recall || crate::recall::any(&self.dir) => self.open_name(ui::READ_FIND, &self.recall_q.clone()),
+            Cmd::Recall => self.modals.push(Modal::AskRecall),
+            Cmd::Phone | Cmd::Bill if self.cur().page != Page::Web || !self.cur().url.starts_with("http") => {
+                self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into()))
+            }
+            Cmd::Phone => self.modals.push(Modal::Phone),
+            Cmd::Bill => {
+                engine::ask_site_memory(self.env.as_ref());
+                self.modals.push(Modal::Bill);
+            }
+            Cmd::Game => {
+                crate::game::toggle();
+                self.play();
+            }
+        }
+    }
+
+    /// Follow Game Mode: step aside while it is on, and come back when it is over.
+    fn play(&mut self) -> bool {
+        let on = crate::game::on();
+        if on == self.gaming {
+            return false;
+        }
+        self.gaming = on;
+        if on {
+            self.sleep_all_now();
+            crate::game::step_aside(self.env.as_ref());
+        } else {
+            crate::game::step_back(self.env.as_ref());
+            unsafe { SetTimer(Some(self.hwnd), 7, 220, None) };
+        }
+        true
+    }
+
+    /// Set the memory limit, in MB, and keep to it. 0 = no limit.
+    fn set_budget(&mut self, mb: u64) {
+        self.set.mem_limit = mb;
+        self.set.ram_strict = mb > 0;
+        self.save_settings();
+        self.tick();
+    }
+
+    /// The largest sleeping tab that may be dropped from memory. It loads again when it is opened.
+    fn heaviest(&self) -> Option<usize> {
+        let free = |t: &Tab| {
+            !t.shown && !t.pinned && !t.audio && !t.pip && !t.loading && t.downloads == 0 && t.burn.is_none()
+                && t.seen.elapsed() >= Duration::from_secs(10) && !store::on_site(&self.set.awake, &t.url)
+        };
+        (0..self.tabs.len())
+            .filter(|i| *i != self.active && free(&self.tabs[*i]))
+            .filter_map(|i| Some((self.tabs[i].view.as_ref().filter(|v| v.suspended)?.memory_used(), self.tabs[i].seen.elapsed(), i)))
+            .max()
+            .map(|x| x.2)
+    }
+
+    /// Search the pages that were read, in the background.
+    fn find_read(&mut self, q: String) {
+        let q = q.trim().to_string();
+        if q.is_empty() || self.private {
+            return;
+        }
+        self.recall_q = q.clone();
+        self.recall_hits.clear();
+        self.recall_busy = true;
+        self.scroll = 0;
+        self.open_page(Page::Recall);
+        let (dir, tx, hwnd) = (self.dir.clone(), self.recall_tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let hits = crate::recall::search(&dir, &q);
+            let _ = tx.send((q, hits));
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_RECALL, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
+    /// Delete the remembered text of one address, or of all pages.
+    fn forget_read(&mut self, url: Option<String>) {
+        if url.is_none() {
+            self.recall_hits.clear();
+        }
+        if !self.private && crate::recall::any(&self.dir) {
+            let dir = self.dir.clone();
+            std::thread::spawn(move || crate::recall::forget(&dir, url.map(|u| vec![u]).as_deref()));
+        }
+    }
+
+    /// Ask the page in front for its text once it has been on screen for a while.
+    fn watch_reading(&mut self) {
+        if !self.set.recall || self.private || self.minimized {
+            return;
+        }
+        let t = &mut self.tabs[self.active];
+        if t.page != Page::Web || t.burn.is_some() || t.loading || t.err.is_some() || !t.shown || t.look == 255 {
+            return;
+        }
+        t.look += 1;
+        if t.look >= 2 {
+            t.look = 255;
+            if let Some(v) = t.view.as_ref().filter(|_| crate::recall::wanted(&t.url)) {
+                v.ask_text(t.id);
+            }
         }
     }
 
@@ -3041,7 +3361,13 @@ impl App {
         dl::release_old();
         self.save_all();
         self.maybe_sync();
+        if !self.detached && !desk::current(&self.dir).is_empty() {
+            self.modals.push(Modal::DeskKeep);
+        }
+        self.watch_reading();
         let mut changed = self.burn_out();
+        crate::game::poll(self.set.game_mode);
+        changed |= self.play();
         if !self.minimized {
             let before = self.mem_total();
             self.mem = engine::memory_report(self.env.as_ref());
@@ -3063,7 +3389,7 @@ impl App {
             }
         }
         let over = self.set.mem_limit > 0 && total > self.set.mem_limit;
-        let sleep_secs = if over { self.set.sleep_secs.min(5) } else { self.set.sleep_secs };
+        let sleep_secs = if over || self.gaming { self.set.sleep_secs.min(5) } else { self.set.sleep_secs };
         let (sleep, drop_after) = (Duration::from_secs(sleep_secs), Duration::from_secs(self.set.discard_min * 60));
         let quiet = crate::shell::idle_ms() >= 700;
         for t in self.tabs.iter_mut().filter(|t| t.tidy > 0 && !t.loading) {
@@ -3096,9 +3422,21 @@ impl App {
                 changed = true;
             }
         }
+        // One tab at a time, so that no more is dropped than needed.
+        let strict = over && self.set.ram_strict;
+        if let Some(i) = self.heaviest().filter(|_| strict) {
+            let t = &mut self.tabs[i];
+            t.view = None;
+            t.back = false;
+            t.fwd = false;
+            changed = true;
+        }
+        if strict || !self.minimized && (self.tabs[self.active].page == Page::Memory || self.bill_open()) {
+            engine::ask_site_memory(self.env.as_ref());
+        }
         let m = unsafe { GetLocalTime() }.wMinute;
         let minute_tick = m != std::mem::replace(&mut self.minute, m);
-        if over && (changed || (minute_tick && quiet)) {
+        if over && (changed || (minute_tick && quiet)) || self.gaming && minute_tick {
             engine::trim_memory(self.env.as_ref());
         }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {
@@ -3552,6 +3890,7 @@ impl App {
                 ui::LINK => self.copied = !self.cur().address().is_empty() && crate::set_clip(self.hwnd, self.cur().address()),
                 ui::HISTORY => self.toggle_page(Page::History),
                 ui::MARKS => self.toggle_page(Page::Bookmarks),
+                ui::GRAB => self.command(Cmd::Grab),
                 _ => self.toggle_page(Page::Downloads),
             },
             Hit::Translate => self.modals.push(Modal::TranslateMenu),
@@ -3561,6 +3900,7 @@ impl App {
             Hit::Wall => self.modals.push(Modal::WallMenu),
             Hit::ClearHistory => self.modals.push(Modal::ConfirmClearHistory),
             Hit::AddMark => self.open_add_mark(),
+            Hit::Find => self.command(Cmd::Recall),
             Hit::Group(g) => self.handle(Ev::Collapse(g)),
             Hit::Close => self.command(Cmd::Quit),
             Hit::Max if self.user_full => self.set_full(false),
@@ -3602,13 +3942,18 @@ impl App {
             Hit::Folder(i) => self.modals.push(Modal::FolderList(i)),
             Hit::MoreMarks(n) => self.modals.push(Modal::MoreMarks(n)),
             Hit::Row(i) => self.row_click(i),
-            Hit::RowDel(i) => match self.cur().page {
+            Hit::RowDel(i) => match self.tabs[self.active].page {
                 Page::History => {
                     let n = self.history.len();
                     if i < n {
-                        self.history.remove(n - 1 - i);
+                        let v = self.history.remove(n - 1 - i);
+                        self.forget_read(Some(v.url));
                         self.touch_history();
                     }
+                }
+                Page::Recall if i < self.recall_hits.len() => {
+                    let f = self.recall_hits.remove(i);
+                    self.forget_read(Some(f.url));
                 }
                 Page::Bookmarks => match self.mark_rows().get(i) {
                     Some(Entry::Mark(i)) => self.handle(Ev::DelBookmark(*i)),
@@ -3675,9 +4020,32 @@ impl App {
         match self.tabs[self.active].page {
             Page::History => self.history.len(),
             Page::Bookmarks => self.mark_rows().len(),
-            Page::Memory => self.mem.len(),
+            Page::Memory => self.mem_rows().len(),
+            Page::Recall => self.recall_hits.len(),
             _ => 0,
         }
+    }
+
+    /// What uses memory: Levser itself, the tabs of this window, and the parts of the web engine. Name, address of the
+    /// page, and bytes.
+    fn mem_rows(&self) -> Vec<(String, String, u64)> {
+        let mut pages: u64 = self.mem.iter().filter(|m| m.0 == engine::PAGES).map(|m| m.1).sum();
+        let mut out: Vec<(String, String, u64)> = Vec::new();
+        for t in &self.tabs {
+            let used = t.view.as_ref().map_or(0, |v| v.memory_used()).min(pages);
+            if used > 0 {
+                pages -= used;
+                out.push((t.label().to_string(), t.url.clone(), used));
+            }
+        }
+        out.extend(self.mem.iter().skip(1).filter(|m| m.0 != engine::PAGES).map(|m| (tr(&m.0).to_string(), String::new(), m.1)));
+        if pages > 1 << 20 {
+            let name = if out.iter().any(|r| !r.1.is_empty()) { tr("Halaman lain dan cadangan") } else { tr(engine::PAGES) };
+            out.push((name.to_string(), String::new(), pages));
+        }
+        out.sort_by_key(|r| std::cmp::Reverse(r.2));
+        out.splice(0..0, self.mem.first().map(|m| (tr(&m.0).to_string(), String::new(), m.1)));
+        out
     }
 
     /// Title, description, text on the right, removable.
@@ -3692,7 +4060,11 @@ impl App {
                 Entry::Folder(i, n) => (self.marks[i].folder.clone(), String::new(), trf("{} bookmark", &[&n]), true),
                 Entry::Mark(i) => (self.marks[i].title.clone(), self.marks[i].url.clone(), String::new(), true),
             },
-            _ => (tr(&self.mem[i].0).to_string(), String::new(), format!("{:.1} MB", self.mem[i].1 as f64 / 1048576.0), false),
+            Page::Recall => {
+                let f = &self.recall_hits[i];
+                (f.title.clone(), f.snip.clone(), when(f.time), true)
+            }
+            _ => Default::default(),
         }
     }
 
@@ -3716,6 +4088,11 @@ impl App {
                 }
             }
             Page::Memory => self.entered_page(),
+            Page::Recall => {
+                if let Some(u) = self.recall_hits.get(i).map(crate::recall::address) {
+                    self.open_new(&u);
+                }
+            }
             _ => {}
         }
     }
@@ -3809,11 +4186,15 @@ fn run_modal(hwnd: HWND, m: Modal) {
             }
         }
         Modal::Destroy => {
+            desk::keep();
             let _ = unsafe { DestroyWindow(hwnd) };
         }
         Modal::DragWindow => wins::drag_window(hwnd),
         Modal::Tear(id, grab) => wins::tear(hwnd, id, grab),
         Modal::QuitAll => wins::quit_all(),
+        Modal::DeskOpen(n) => desk::open(hwnd, &n),
+        Modal::DeskSaveAs(n) => desk::save_as(&n),
+        Modal::DeskKeep => desk::keep(),
         _ => {}
     }
 }
