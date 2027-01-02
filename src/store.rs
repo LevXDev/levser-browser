@@ -211,6 +211,11 @@ fn base_dir() -> PathBuf {
     local.join("Levser")
 }
 
+/// Programs Levser fetched for itself, shared by all profiles.
+pub fn tools_dir() -> PathBuf {
+    base_dir().join("alat")
+}
+
 /// Strip unsafe characters from a profile name (prevents leaving the folder, limits the length).
 pub fn clean_profile(name: &str) -> String {
     name.chars()

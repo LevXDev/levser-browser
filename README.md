@@ -15,9 +15,14 @@
   <img src="screenshot/home-en.png" width="88%" alt="Levser Browser New Tab Page">
 </p>
 
+## What's New in v1.3.1
+
+- **More Sites in "Download from a Link"** — Paste a link to a single YouTube or Vimeo video and choose a quality, or only the sound. Levser uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) for these sites, a separate free program it fetches only after you agree.
+- **Faster Large Downloads** — Up to six connections at once when the server allows it.
+
 ## What's New in v1.3.0
 
-- **Download from a Link** — A new toolbar button: paste a link, Levser opens the page itself and lists the videos and pictures it finds. No third-party website in between. Works on pages such as TikTok, Instagram, Facebook, and Pinterest; YouTube and DRM-protected videos are not supported.
+- **Download from a Link** — A new toolbar button: paste a link, Levser opens the page itself and lists the videos and pictures it finds. No third-party website in between. Works on pages such as TikTok, Instagram, Facebook, and Pinterest. For sites that play their videos in pieces, such as YouTube and Vimeo, Levser offers to fetch [yt-dlp](https://github.com/yt-dlp/yt-dlp), a separate free program. DRM-protected videos are not supported; only save videos you are allowed to keep.
 - **Desk Mode** — Save all windows with their tabs and their places on every monitor, and switch between desks from `Ctrl+K`. Desks that are not open use no RAM.
 - **RAM Budget** — Type `ram 800` in `Ctrl+K` and Levser puts the largest tabs to sleep, then unloads them, to stay near it. The memory page now shows how much each site uses.
 - **Game Mode** — While a game runs, tabs sleep and the game gets the processor first.
@@ -128,7 +133,7 @@ Measured side-by-side on the **same machine** with isolated clean profiles (`LEV
 
 ### Feature Comparison
 
-| Feature | **Levser Browser v1.3.0** | **Brave Browser** | **Google Chrome** |
+| Feature | **Levser Browser v1.3.1** | **Brave Browser** | **Google Chrome** |
 | :--- | :---: | :---: | :---: |
 | **UI & Shell Language** | **100% Native Rust (Win32 + GDI+)** | C++ Chromium Views | C++ Chromium Views |
 | **Built-in Ad & Tracker Blocker** | **Brave `adblock-rust` (`154,184` rules, `100/100`)** + YouTube engine | **Brave `adblock-rust`** (full lists) | None (requires extension; MV3 limits) |

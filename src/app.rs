@@ -289,6 +289,8 @@ pub enum Ev {
     /// Find what can be downloaded at this link.
     Grab(String),
     GrabTick,
+    /// The user agreed to fetch yt-dlp, which then reads this address.
+    ToolGet(String),
     /// Start the download: cookies, and whether it may be listed on disk.
     MediaGo(crate::media::MediaItem, String, bool),
     /// Show a message.
@@ -336,6 +338,9 @@ pub enum Modal {
     ExtMenu,
     TranslateMenu,
     MediaMenu,
+    /// What yt-dlp found.
+    FoundMenu,
+    AskTool(String),
     /// Right-click menu of one extension icon on the toolbar.
     ExtOne(usize),
     AskExt(String, crate::crx::Info),
@@ -424,6 +429,8 @@ impl Page {
 
 /// How often the page of a pasted link is searched, every 0.7 seconds.
 const GRAB_LOOKS: u8 = 22;
+/// Stands for yt-dlp where media answers name their tab.
+const TOOL_ID: u64 = u64::MAX;
 
 struct Tab {
     id: u64,
@@ -438,6 +445,8 @@ struct Tab {
     media_wait: u32,
     /// Looks left at the page of a pasted link, until something to download shows up; 0 = not looking.
     grab: u8,
+    /// The page plays something whose file it does not name.
+    blob: bool,
     page: Page,
     url: String,
     title: String,
@@ -476,6 +485,7 @@ impl Tab {
     fn forget_media(&mut self) {
         self.media = Vec::new();
         self.media_wait = 0;
+        self.blob = false;
     }
     /// `awake`: sites that must not be put to sleep.
     fn can_sleep(&self, awake: &[String]) -> bool {
@@ -688,6 +698,9 @@ pub struct App {
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
+    /// What yt-dlp found last, and whether it is still looking.
+    found: Vec<crate::media::MediaItem>,
+    tool_busy: bool,
     sugg_tx: std::sync::mpsc::Sender<(usize, String, Vec<Bookmark>)>,
     sugg_rx: std::sync::mpsc::Receiver<(usize, String, Vec<Bookmark>)>,
     /// Pre-warmed hidden WebView2 controller ready for instant 0 ms navigation on the next search or tab.
@@ -981,6 +994,8 @@ impl App {
             tr_rx,
             media_tx,
             media_rx,
+            found: Vec::new(),
+            tool_busy: false,
             sugg_tx,
             sugg_rx,
             warm_view: None,
@@ -1303,7 +1318,7 @@ impl App {
         let blank = self.ext_newtab().filter(|u| u == url).unwrap_or_default();
         let title = if blank.is_empty() { title } else { tr("Tab baru") };
         self.tabs.push(Tab {
-            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0, grab: 0,
+            id, blank, opener: 0, readable: false, media: Vec::new(), media_wait: 0, grab: 0, blob: false,
             page: if internal { Page::from_url(url) } else { Page::Web },
             url: if internal { String::new() } else { url.into() },
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
@@ -1742,8 +1757,8 @@ impl App {
         let Some(url) = crate::media::find_link(text) else {
             return self.modals.push(Modal::Msg(tr("Itu bukan tautan yang lengkap. Salin alamat video atau gambarnya, lalu tempel di sini.").into()));
         };
-        if crate::media::refused(&url) {
-            return self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Levser tidak menyediakannya di sini.").into()));
+        if crate::media::in_pieces(&url) {
+            return self.ask_tool(&url);
         }
         if let Some(item) = crate::media::direct(&url) {
             return self.handle(Ev::MediaDl(item));
@@ -1757,17 +1772,50 @@ impl App {
         unsafe { SetTimer(Some(self.hwnd), 8, 700, None) };
     }
 
+    /// Ask yt-dlp about an address. It has to be fetched first, with the user's consent.
+    fn ask_tool(&mut self, url: &str) {
+        if self.tool_busy {
+            return;
+        }
+        if crate::media::in_pieces(url) && !crate::media::one_video(url) {
+            self.modals.push(Modal::Msg(tr("Ini bukan tautan ke satu video. Buka videonya dulu, atau tempel tautannya.").into()));
+        } else if crate::ytdlp::find().is_some() {
+            self.run_tool(url.into(), false);
+        } else {
+            self.modals.push(Modal::AskTool(url.into()));
+        }
+    }
+
+    fn run_tool(&mut self, url: String, fetch: bool) {
+        self.tool_busy = true;
+        let (tx, hwnd) = (self.media_tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let r = if fetch { crate::ytdlp::install() } else { Ok(()) }.and_then(|_| crate::ytdlp::read(&url));
+            let _ = tx.send(match r {
+                Ok(items) => (TOOL_ID, String::new(), items),
+                Err(e) => (TOOL_ID, e, Vec::new()),
+            });
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+        });
+    }
+
     /// Open the media menu once every answer is in, if the user is still on that tab.
     fn media_ready(&mut self, id: u64) {
         let t = &mut self.tabs[self.active];
         if t.id == id && t.media_wait == 0 && t.page == Page::Web {
-            if t.grab > 0 {
+            let named = t.media.iter().any(|m| m.kind != crate::media::Kind::Image);
+            let pasted = t.grab > 0;
+            if pasted {
                 // Pictures are there long before a video is, so they have to wait for it a little.
-                let found = t.media.iter().any(|m| m.kind != crate::media::Kind::Image) || !t.media.is_empty() && t.grab < GRAB_LOOKS - 6;
+                let found = named || (t.blob || !t.media.is_empty()) && t.grab < GRAB_LOOKS - 6;
                 if !found && t.grab > 1 {
                     return;
                 }
                 t.grab = 0;
+            }
+            if !named && (t.blob || pasted && t.media.is_empty()) {
+                let url = t.url.clone();
+                return self.ask_tool(&url);
             }
             self.modals.push(if t.media.is_empty() {
                 Modal::Msg(tr("Tidak ada media yang terdeteksi di halaman ini.").into())
@@ -2661,6 +2709,7 @@ impl App {
                 t.media_wait = t.media_wait.saturating_sub(1);
                 let (title, ua, items) = crate::media::parse_page(&v);
                 let url = t.url.clone();
+                t.blob = items.iter().any(|d| d.kind != crate::media::Kind::Image && !d.src.starts_with("http"));
                 crate::media::enrich_from_dom(&mut t.media, if title.is_empty() { &t.title } else { &title }, &ua, &items, &url);
                 for m in t.media.iter_mut().filter(|m| m.kind == crate::media::Kind::Hls && !m.probed).take(4) {
                     let Some(v) = &t.view else { break };
@@ -2676,6 +2725,12 @@ impl App {
             }
             Ev::MediaMsg => {
                 while let Ok((id, of, items)) = self.media_rx.try_recv() {
+                    if id == TOOL_ID {
+                        self.tool_busy = false;
+                        self.found = items;
+                        self.modals.push(if self.found.is_empty() { Modal::Msg(format!("{}\n\n{of}", tr("Videonya tidak bisa dibaca."))) } else { Modal::FoundMenu });
+                        continue;
+                    }
                     let Some(i) = self.index(id) else { continue };
                     let t = &mut self.tabs[i];
                     // The tab moved to another page while this was being read.
@@ -2691,6 +2746,7 @@ impl App {
                 }
             }
             Ev::Grab(text) => self.grab(&text),
+            Ev::ToolGet(url) => self.run_tool(url, true),
             Ev::GrabTick => {
                 if self.tabs.iter().all(|t| t.grab == 0) {
                     let _ = unsafe { KillTimer(Some(self.hwnd), 8) };
@@ -2700,9 +2756,10 @@ impl App {
                     t.grab = 0; // the page itself says what went wrong
                 }
                 if t.grab > 0 && t.media_wait == 0 && t.page == Page::Web {
-                    if crate::media::refused(&t.url) {
+                    if crate::media::in_pieces(&t.url) {
                         t.grab = 0;
-                        self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Levser tidak menyediakannya di sini.").into()));
+                        let url = t.url.clone();
+                        self.ask_tool(&url);
                     } else if let Some(v) = &t.view {
                         t.grab = (t.grab - 1).max(1);
                         t.media_wait = 1;
@@ -3141,8 +3198,9 @@ impl App {
                 let t = &mut self.tabs[self.active];
                 match &t.view {
                     Some(_) if t.media_wait > 0 => {}
-                    Some(_) if t.page == Page::Web && crate::media::refused(&t.url) => {
-                        self.modals.push(Modal::Msg(tr("YouTube tidak mengizinkan unduhan, jadi Levser tidak menyediakannya di sini.").into()));
+                    Some(_) if t.page == Page::Web && crate::media::in_pieces(&t.url) => {
+                        let url = t.url.clone();
+                        self.ask_tool(&url);
                     }
                     Some(v) if t.page == Page::Web && t.url.starts_with("http") => {
                         t.media_wait = 1;

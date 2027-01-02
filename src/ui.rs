@@ -794,7 +794,7 @@ impl App {
             self.paint_meter(&c, rect(rx, y + s(2), s(80), s(30)));
         }
         for (n, i) in self.extra_tools(w).into_iter().rev().enumerate() {
-            self.button(&c, rect(w - s(44) - s(37) * (n as i32 + 1), y, s(34), s(34)), if i == LINK && self.copied { "\u{E73E}" } else { TOOLS[i].0 }, Hit::Tool(i as u8), true, None);
+            self.button(&c, rect(w - s(44) - s(37) * (n as i32 + 1), y, s(34), s(34)), if i == LINK && self.copied { "\u{E73E}" } else if i == GRAB && self.tool_busy { "\u{E916}" } else { TOOLS[i].0 }, Hit::Tool(i as u8), true, None);
         }
         // Classic Brave Hamburger Menu (☰) on far right
         self.button(&c, rect(w - s(44), y, s(34), s(34)), "\u{E700}", Hit::Menu, true, None);
@@ -2255,6 +2255,12 @@ impl App {
                     let t = if on { "Hapus meja {}? Jendela yang terbuka sekarang tetap ada." } else { "Hapus meja {} beserta daftar tabnya? Tindakan ini tidak bisa dibatalkan." };
                     self.open_ask(trf(t, &[&n]), "Hapus", Some(Ev::DeskDel(n)), true)
                 }
+                Modal::AskTool(url) => self.open_ask(
+                    "Situs ini memutar videonya dalam potongan. Untuk mengunduhnya, Levser memakai yt-dlp, program gratis dari github.com/yt-dlp (sekitar 24 MB). Unduh yt-dlp sekarang? Unduh hanya video yang boleh kamu simpan.".into(),
+                    "Unduh",
+                    Some(Ev::ToolGet(url)),
+                    true,
+                ),
                 Modal::AskRecall => self.open_ask(
                     "Levser bisa mengingat isi halaman yang kamu baca, supaya kamu bisa mencarinya lewat kalimat yang kamu ingat. Isinya terenkripsi di komputer ini saja. Jendela privat, Tab Bara, dan halaman dengan kolom password tidak pernah dicatat. Nyalakan?".into(),
                     "Nyalakan",
@@ -2496,11 +2502,12 @@ impl App {
                     }
                     self.open_menu(v, 300, 13, Some(Hit::Translate));
                 }
-                Modal::MediaMenu => {
+                which @ (Modal::MediaMenu | Modal::FoundMenu) => {
+                    let found = matches!(which, Modal::FoundMenu);
                     let row = |glyph, text, key, ev| Item { look: Look::Row, glyph, text, key, on: false, ev };
-                    let mut v = vec![row("\u{E714}", tr("Media di halaman ini").into(), "", None), sep()];
+                    let mut v = vec![row("\u{E714}", tr(if found { "Pilih yang mau diunduh" } else { "Media di halaman ini" }).into(), "", None), sep()];
                     // As many as fit on a small screen; the best ones come first.
-                    for m in self.tabs[self.active].media.iter().take(14) {
+                    for m in if found { &self.found } else { &self.tabs[self.active].media }.iter().take(14) {
                         let glyph = match m.kind {
                             crate::media::Kind::Audio => "\u{E8D6}",
                             crate::media::Kind::Image => "\u{E8B9}",
@@ -2510,7 +2517,7 @@ impl App {
                     }
                     v.push(sep());
                     v.push(cmd("\u{E896}", "Buka daftar unduhan", "Ctrl+J", Cmd::Downloads));
-                    let at = if self.has_media() { Hit::Media } else { Hit::Menu };
+                    let at = if found && self.tool(GRAB) { Hit::Tool(GRAB as u8) } else if self.has_media() { Hit::Media } else { Hit::Menu };
                     self.open_menu(v, 380, 16, Some(at));
                 }
                 Modal::ExtOne(i) => {
@@ -3016,8 +3023,23 @@ impl App {
         // Dialogs with an EDIT box must not capture the mouse, so that the box can be clicked.
         let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::Palette { .. });
         self.hide_suggest();
+        // A box left over from a dialog that was replaced would stay on top of this one.
+        let mine = match &pop.kind {
+            Kind::AddMark { title, url } => [*title, *url],
+            Kind::Rename { edit, .. } | Kind::Palette { edit, .. } => [*edit, HWND::default()],
+            _ => [HWND::default(); 2],
+        };
         self.pop = Some(pop);
         unsafe {
+            let mut old = Vec::new();
+            let mut at = None;
+            while let Ok(e) = FindWindowExW(Some(self.menu), at, w!("EDIT"), None) {
+                old.push(e);
+                at = Some(e);
+            }
+            for e in old.into_iter().filter(|e| !mine.contains(e)) {
+                let _ = DestroyWindow(e);
+            }
             let _ = SetWindowPos(self.menu, Some(HWND_TOP), p.x, p.y, w, h, SWP_SHOWWINDOW);
             let _ = SetForegroundWindow(self.menu);
             let _ = SetFocus(Some(self.menu));

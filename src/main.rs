@@ -19,6 +19,7 @@ mod shell;
 mod store;
 mod translate;
 mod update;
+mod ytdlp;
 
 use app::{dispatch, drain, key_to_cmd, wins, App, Ev, SETTING_TEXT, WM_DRAIN};
 use std::collections::hash_map::DefaultHasher;

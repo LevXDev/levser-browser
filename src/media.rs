@@ -1,6 +1,6 @@
 //! Finds video and audio on a page and downloads it: plain files and HLS playlists.
 //! Nothing is requested from a site until the user opens the media menu. DRM is never touched, and
-//! YouTube is left out on purpose: its terms do not allow downloads (see `refused`).
+//! YouTube sends its videos in pieces a page cannot name, so `ytdlp` is asked about those (see `in_pieces`).
 //! Based on work by PhamTriHien.
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -21,6 +21,9 @@ pub const STOPPED: u8 = 3;
 
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEMS: usize = 24;
+/// How much one request asks for, and how many run at once for one file.
+const PIECE: i64 = 8 * 1024 * 1024;
+const CONNECTIONS: i64 = 6;
 
 const FAILED: &str = "Unduhan media gagal";
 const CANCELED: &str = "Dibatalkan";
@@ -279,13 +282,22 @@ fn extract_host(url: &str) -> String {
     crate::store::host_of(url).to_ascii_lowercase()
 }
 
-/// YouTube's terms of service do not allow downloads, so Madify offers none there, nor for its videos embedded in
-/// other sites.
-pub fn refused(url: &str) -> bool {
+/// YouTube and its video servers: what their pages request are pieces of no use one by one.
+pub fn in_pieces(url: &str) -> bool {
     let host = extract_host(url);
     ["youtube.com", "youtube-nocookie.com", "youtu.be", "googlevideo.com"]
         .iter()
         .any(|d| host.strip_suffix(d).is_some_and(|sub| sub.is_empty() || sub.ends_with('.')))
+}
+
+/// Whether a YouTube address is about one video, not the front page or a channel.
+pub fn one_video(url: &str) -> bool {
+    let (path, query) = split_url_parts(url);
+    let path = path.split_once("://").and_then(|p| p.1.split_once('/')).map_or("", |p| p.1);
+    match extract_host(url).ends_with("youtu.be") {
+        true => !path.is_empty(),
+        false => path == "watch" && query.split(['&', '#']).any(|q| q.len() > 2 && q.starts_with("v=")) || ["shorts/", "live/", "embed/", "clip/", "v/"].iter().any(|p| path.len() > p.len() && path.starts_with(p)),
+    }
 }
 
 fn without_fragment(url: &str) -> String {
@@ -342,7 +354,7 @@ pub fn classify_request(url: &str, media: bool, referer: &str, origin: &str, ua:
         return None;
     }
     let path_ext = url_ext(url);
-    if refused(url) || refused(referer) {
+    if in_pieces(url) || in_pieces(referer) {
         return None;
     }
     let kind = match path_ext.as_str() {
@@ -578,7 +590,7 @@ pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, ua: &str, do
             }
             continue;
         }
-        if refused(&d.src) {
+        if in_pieces(&d.src) {
             continue;
         }
         let url = without_fragment(&d.src);
@@ -939,9 +951,6 @@ fn send(site: &Site, path: &str, ua: &str, headers: &str) -> Fallible<Response> 
 fn open(src: &Source, url: &str, range: Option<(i64, Option<i64>)>) -> Fallible<Response> {
     let mut url = url.to_string();
     for _ in 0..8 {
-        if refused(&url) {
-            return Err(REFUSED);
-        }
         let (site, path) = split_address(&url)?;
         let r = send(&site, &path, &src.ua, &src.headers(&site, range))?;
         if !matches!(r.code, 301 | 302 | 303 | 307 | 308) {
@@ -1048,6 +1057,65 @@ fn fetch(src: &Source, url: &str, range: Option<(i64, i64)>, file: &mut File, jo
     }
 }
 
+/// Size and type of a file, when its server can send any part of it.
+fn probe(src: &Source, url: &str) -> Option<(i64, String)> {
+    let r = open(src, url, Some((0, Some(1)))).ok().filter(|r| r.code == 206)?;
+    let size = r.header(WINHTTP_QUERY_CONTENT_RANGE).rsplit_once('/')?.1.trim().parse().ok()?;
+    let mime = r.header(WINHTTP_QUERY_CONTENT_TYPE).to_ascii_lowercase();
+    (size > 0 && !mime.starts_with("text/") && !mime.contains("mpegurl")).then_some((size, mime))
+}
+
+/// Downloads a whole file to `path`, which `file` is open on. Like LevDown, over several connections at once when the
+/// server allows it: many sites limit the speed of each one.
+fn save(src: &Source, url: &str, known: Option<(i64, String)>, path: &Path, file: &mut File, job: &Job, mut whole: Option<&mut String>) -> Fallible<()> {
+    if let Some((size, mime)) = known {
+        let before = job.got.load(Relaxed);
+        file.set_len(size as u64).map_err(disk)?;
+        match pieces(src, url, size, path, job) {
+            Ok(()) => {
+                if let Some(w) = &mut whole {
+                    **w = mime;
+                }
+                return Ok(());
+            }
+            // Some servers want a single, ordinary request.
+            Err(REFUSED) => {
+                job.got.store(before, Relaxed);
+                file.set_len(0).map_err(disk)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    fetch(src, url, None, file, job, whole)
+}
+
+fn pieces(src: &Source, url: &str, size: i64, path: &Path, job: &Job) -> Fallible<()> {
+    let (next, bad) = (AtomicI64::new(0), Mutex::new(None));
+    let stop = || bad.lock().map_or(true, |b| b.is_some());
+    let work = || -> Fallible<()> {
+        let mut f = OpenOptions::new().write(true).open(path).map_err(disk)?;
+        while !stop() {
+            let a = next.fetch_add(PIECE, Relaxed);
+            if a >= size {
+                break;
+            }
+            f.seek(SeekFrom::Start(a as u64)).map_err(disk)?;
+            fetch(src, url, Some((a, size.min(a + PIECE))), &mut f, job, None)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|s| {
+        for _ in 0..(size.div_euclid(PIECE) + 1).min(CONNECTIONS) {
+            s.spawn(|| {
+                if let (Err(e), Ok(mut b)) = (work(), bad.lock()) {
+                    b.get_or_insert(e);
+                }
+            });
+        }
+    });
+    bad.into_inner().ok().flatten().map_or(Ok(()), Err)
+}
+
 fn playlist(src: &Source, url: &str) -> Fallible<String> {
     let r = open(src, url, None)?;
     if r.code != 200 {
@@ -1132,8 +1200,23 @@ fn work(item: &MediaItem, cookie: &str, mut file: File, job: &Job) -> Fallible<(
         return download_hls(item, &src, &mut file, job).map(|(p, e)| (p, e.into()));
     }
     let first = job.parts.lock().ok().and_then(|p| p.first().cloned()).ok_or(FAILED)?;
+    if let Some(sound) = &item.audio_url {
+        let all = (probe(&src, &item.url), probe(&src, sound));
+        if let (Some((v, _)), Some((a, _))) = &all {
+            job.total.store(v + a, Relaxed);
+        }
+        save(&src, &item.url, all.0, &first, &mut file, job, None)?;
+        let (a, out) = (job.part("audio")?, job.part("mux")?);
+        save(&src, sound, all.1, &a, &mut File::create(&a).map_err(disk)?, job, None)?;
+        mux_fmp4(&first, &a, &out, job)?;
+        return Ok((out, "mp4".into()));
+    }
     let mut mime = String::new();
-    fetch(&src, &item.url, None, &mut file, job, Some(&mut mime))?;
+    let size = if item.kind == Kind::Image { None } else { probe(&src, &item.url) };
+    if let Some((n, _)) = &size {
+        job.total.store(*n, Relaxed);
+    }
+    save(&src, &item.url, size, &first, &mut file, job, Some(&mut mime))?;
     let kind = match mime.split('/').next() {
         Some("audio") => Kind::Audio,
         Some("image") => Kind::Image,
@@ -1691,12 +1774,18 @@ mod tests {
     }
 
     #[test]
-    fn youtube_is_left_out() {
+    fn youtube_goes_to_ytdlp() {
         for u in ["https://www.youtube.com/watch?v=1", "https://m.youtube.com/", "https://youtu.be/1", "https://www.youtube-nocookie.com/embed/1", "https://rr1.googlevideo.com/videoplayback?id=1", "https://manifest.googlevideo.com/a.m3u8"] {
-            assert!(refused(u) && classify_request(u, true, "https://blog.test/", "", "UA").is_none(), "{u}");
+            assert!(in_pieces(u) && classify_request(u, true, "https://blog.test/", "", "UA").is_none(), "{u}");
         }
         assert!(classify_request("https://cdn.test/a.mp4", true, "https://www.youtube.com/", "", "UA").is_none());
-        assert!(!refused("https://notyoutube.com/a.mp4") && !refused("https://youtube.com.test/a.mp4"));
+        assert!(!in_pieces("https://notyoutube.com/a.mp4") && !in_pieces("https://youtube.com.test/a.mp4"));
+        for u in ["https://www.youtube.com/watch?v=abc", "https://www.youtube.com/watch?list=1&v=abc", "https://youtu.be/abc?t=1", "https://m.youtube.com/shorts/abc", "https://www.youtube.com/live/abc"] {
+            assert!(one_video(u), "{u}");
+        }
+        for u in ["https://www.youtube.com/", "https://www.youtube.com", "https://www.youtube.com/watch", "https://www.youtube.com/@name", "https://www.youtube.com/shorts/", "https://youtu.be/"] {
+            assert!(!one_video(u), "{u}");
+        }
         let mut list = Vec::new();
         let dom = DomMedia { src: "https://rr1.googlevideo.com/videoplayback?id=1".into(), kind: Kind::Video, title: String::new(), width: 0, height: 0, duration: 0.0, playing: true };
         enrich_from_dom(&mut list, "Blog", "UA", &[dom], "https://blog.test/");

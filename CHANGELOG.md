@@ -2,6 +2,15 @@
 
 All notable changes to **Levser Browser** are documented in this file.
 
+## [1.3.1] - 2027-01-02
+
+### Added
+- "Download from a link" also handles sites that play their videos in pieces, such as YouTube and Vimeo. Levser uses yt-dlp for those: a separate free program, fetched from its own GitHub releases only after you agree, and checked against its SHA-256 digest.
+- Large downloads use up to six connections at once when the server allows it.
+
+### Fixed
+- The link box no longer stays on top of a message that appears while it is open.
+
 ## [1.3.0] - 2027-01-02
 
 ### Added
